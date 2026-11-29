@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { revalidatePath } from 'next/cache';
 import { getSystemSetting, setSystemSetting } from '@/lib/system-settings';
 import { logAuditEvent } from '@/lib/audit';
 import { verifyStaffSession } from '@/lib/admin-auth';
@@ -6,16 +7,22 @@ import { client } from '@/db';
 
 export async function GET() {
   try {
-    const killSwitch = await getSystemSetting<boolean>('kill_switch_active', false);
-    const warehouse = await getSystemSetting('active_warehouse', {
-      store_ids: ['4240a87a-4ea5-11f1-0a80-1b5c0008497a'],
-      name: 'Car City 1 ярус Подвал',
-    });
+    const [killSwitch, wholesalePricesEnabled, stockBonusEnabled, warehouse] = await Promise.all([
+      getSystemSetting<boolean>('kill_switch_active', false),
+      getSystemSetting<boolean>('wholesale_prices_enabled', false),
+      getSystemSetting<boolean>('stock_bonus_enabled', false),
+      getSystemSetting('active_warehouse', {
+        store_ids: ['4240a87a-4ea5-11f1-0a80-1b5c0008497a'],
+        name: 'Car City 1 ярус Подвал',
+      }),
+    ]);
 
     return NextResponse.json({
       success: true,
       settings: {
-        killSwitchActive: killSwitch,
+        killSwitchActive: killSwitch === true,
+        wholesalePricesEnabled: wholesalePricesEnabled === true,
+        stockBonusEnabled: stockBonusEnabled === true,
         activeWarehouse: warehouse,
       },
     });
@@ -30,7 +37,7 @@ export async function POST(request: Request) {
     const body = await request.json();
     const { key, value, staffUserId } = body;
 
-    // Strict Server-Side Authorization: Only Director can modify system settings (Kill Switch, Warehouse)
+    // Strict Server-Side Authorization: Only Director can modify system settings
     const auth = await verifyStaffSession(request, ['director'], staffUserId);
     if (!auth.authorized) {
       return NextResponse.json({ error: auth.error }, { status: auth.status });
@@ -40,15 +47,54 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'Не указан ключ или значение' }, { status: 400 });
     }
 
-    const success = await setSystemSetting(key, value, staffUserId);
+    if (!['kill_switch_active', 'wholesale_prices_enabled', 'stock_bonus_enabled', 'active_warehouse'].includes(key)) {
+      return NextResponse.json({ error: 'Недопустимый параметр настройки' }, { status: 400 });
+    }
+
+    const sanitizedValue =
+      key === 'kill_switch_active' || key === 'wholesale_prices_enabled' || key === 'stock_bonus_enabled'
+        ? value === true || value === 'true'
+        : value;
+
+    const actorId = auth.user?.id || staffUserId || undefined;
+    const success = await setSystemSetting(key, sanitizedValue, actorId);
+    if (!success) {
+      return NextResponse.json({ error: 'Не удалось сохранить настройку в базе данных' }, { status: 500 });
+    }
 
     if (key === 'kill_switch_active') {
       logAuditEvent({
-        userId: staffUserId || null,
+        userId: actorId || null,
         action: 'KILL_SWITCH_TOGGLED',
         entityType: 'system',
-        details: { killSwitchActive: value },
+        details: { killSwitchActive: sanitizedValue },
       });
+    } else if (key === 'wholesale_prices_enabled') {
+      logAuditEvent({
+        userId: actorId || null,
+        action: 'WHOLESALE_PRICES_TOGGLED',
+        entityType: 'system',
+        details: { wholesalePricesEnabled: sanitizedValue },
+      });
+      try {
+        revalidatePath('/');
+        revalidatePath('/catalog');
+        revalidatePath('/cart');
+        revalidatePath('/checkout');
+      } catch {}
+    } else if (key === 'stock_bonus_enabled') {
+      logAuditEvent({
+        userId: actorId || null,
+        action: 'STOCK_BONUS_TOGGLED',
+        entityType: 'system',
+        details: { stockBonusEnabled: sanitizedValue },
+      });
+      try {
+        revalidatePath('/');
+        revalidatePath('/catalog');
+        revalidatePath('/cart');
+        revalidatePath('/product/[id]', 'page');
+      } catch {}
     } else if (key === 'active_warehouse') {
       logAuditEvent({
         userId: staffUserId || null,

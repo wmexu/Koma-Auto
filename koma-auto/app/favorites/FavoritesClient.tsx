@@ -4,14 +4,45 @@ import { useState, useEffect, useRef } from 'react';
 import Link from 'next/link';
 import ProductCard from '../../components/ProductCard/ProductCard';
 import { useFavoritesStore } from '../../store/useFavoritesStore';
+import { useAuthStore } from '../../store/useAuthStore';
 import styles from './Favorites.module.css';
 
 export default function FavoritesClient() {
-  const { items } = useFavoritesStore();
-  const validItems = items.filter(item => item && item.price >= 500);
+  const { items, setItems } = useFavoritesStore();
+  const { user, userProfile } = useAuthStore();
+  const validItems = items.filter(item => item && (item.retailPrice ?? item.price) >= 500 && item.price > 0);
   const [page, setPage] = useState(1);
   const ITEMS_PER_PAGE = 10;
   const headerRef = useRef<HTMLHeadingElement>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const ids = useFavoritesStore.getState().items.map(i => i?.id).filter(Boolean);
+    if (ids.length === 0) return;
+
+    (async () => {
+      try {
+        const idToken = await user?.getIdToken?.().catch(() => null);
+        const res = await fetch('/api/products/batch', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+          },
+          body: JSON.stringify({ ids }),
+        });
+        if (!res.ok || cancelled) return;
+        const fresh = await res.json();
+        if (!cancelled && Array.isArray(fresh) && fresh.length > 0) {
+          const freshMap = new Map(fresh.map((p: any) => [p.id, p]));
+          const next = useFavoritesStore.getState().items.map(it => freshMap.get(it.id) || it);
+          setItems(next);
+        }
+      } catch {}
+    })();
+
+    return () => { cancelled = true; };
+  }, [user?.uid, userProfile?.role, userProfile?.wholesalePricesEnabled, setItems]);
 
   const totalPages = Math.ceil(validItems.length / ITEMS_PER_PAGE) || 1;
 

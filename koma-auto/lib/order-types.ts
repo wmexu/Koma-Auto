@@ -4,6 +4,7 @@ export interface OrderItem {
   id: string;
   name: string;
   price: number;
+  retailPrice?: number;
   quantity: number;
   image?: string;
   article?: string;
@@ -50,6 +51,7 @@ export interface Order {
   moySkladOrderId?: string;
   moySkladTaskId?: string;
   isTestOrder?: boolean;
+  pricingTier?: 'retail' | 'wholesale';
   promoCode?: string;
   notificationSent?: boolean;
   // Cancellation and refund attributes

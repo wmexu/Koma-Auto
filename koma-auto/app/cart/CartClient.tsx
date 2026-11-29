@@ -4,7 +4,7 @@ import { useState, useEffect, useRef } from 'react';
 import Link from 'next/link';
 import Image from 'next/image';
 import { Trash2, ArrowRight, Heart, Grid2x2, Rows3, AlertTriangle, X } from 'lucide-react';
-import { useCartStore } from '../../store/useCartStore';
+import { useCartStore, getVisualMaxStock } from '../../store/useCartStore';
 import { useFavoritesStore } from '../../store/useFavoritesStore';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useToastStore } from '../../store/useToastStore';
@@ -32,8 +32,8 @@ export default function CartClient() {
   const router = useRouter();
   const { user, userProfile } = useAuthStore();
   const { addToast } = useToastStore();
-  const { items, removeItem, updateQuantity, clearCart, getTotalPrice } = useCartStore();
-  const { toggleFavorite, isFavorite, items: favoriteItems } = useFavoritesStore();
+  const { items, removeItem, updateQuantity, clearCart, getTotalPrice, setItems, stockBonusEnabled, setStockBonusEnabled } = useCartStore();
+  const { toggleFavorite, isFavorite, items: favoriteItems, setItems: setFavoriteItems } = useFavoritesStore();
 
   const [cartGridColumns, setCartGridColumns] = useState<1 | 2>(1);
   const [favGridColumns, setFavGridColumns] = useState<1 | 2>(2);
@@ -45,20 +45,58 @@ export default function CartClient() {
   const [isApplyingPromo, setIsApplyingPromo] = useState(false);
   const [isCheckingStock, setIsCheckingStock] = useState(false);
   const [killSwitchActive, setKillSwitchActive] = useState(false);
+  const [wholesalePricesEnabled, setWholesalePricesEnabled] = useState(false);
   const [appliedPromo, setAppliedPromo] = useState<AppliedPromo | null>(null);
   const [qtyInputs, setQtyInputs] = useState<Record<string, string>>({});
 
-  const validItems = items.filter(item => item && item.price >= 500);
-  const validFavoriteItems = favoriteItems.filter(item => item && item.price >= 500);
+  const validItems = items.filter(item => item && (item.retailPrice ?? item.price) >= 500 && item.price > 0);
+  const validFavoriteItems = favoriteItems.filter(item => item && (item.retailPrice ?? item.price) >= 500 && item.price > 0);
   const totalPrice = validItems.reduce((acc, item) => acc + item.price * item.quantity, 0);
 
   useEffect(() => {
-    // Check emergency kill switch status
+    let cancelled = false;
+    const cartIds = useCartStore.getState().items.map((i) => i?.id).filter(Boolean);
+    const favIds = useFavoritesStore.getState().items.map((i) => i?.id).filter(Boolean);
+    const allIds = Array.from(new Set([...cartIds, ...favIds]));
+    if (allIds.length === 0) return;
+
+    (async () => {
+      try {
+        const idToken = await user?.getIdToken?.().catch(() => null);
+        const res = await fetch('/api/products/batch', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+          },
+          body: JSON.stringify({ ids: allIds }),
+        });
+        if (!res.ok || cancelled) return;
+        const fresh = await res.json();
+        if (cancelled || !Array.isArray(fresh) || fresh.length === 0) return;
+        const freshMap = new Map(fresh.map((p: any) => [p.id, p]));
+        const curCart = useCartStore.getState().items;
+        const curFavs = useFavoritesStore.getState().items;
+        setItems(curCart.map((c) => {
+          const f = freshMap.get(c.id);
+          return f ? { ...f, quantity: c.quantity } : c;
+        }));
+        setFavoriteItems(curFavs.map((fv) => freshMap.get(fv.id) || fv));
+      } catch {}
+    })();
+
+    return () => { cancelled = true; };
+  }, [user?.uid, userProfile?.role, wholesalePricesEnabled, setItems, setFavoriteItems]);
+
+  useEffect(() => {
+    // Check emergency kill switch and wholesale pricing switch status
     fetch('/api/admin/settings')
       .then((res) => res.json())
       .then((data) => {
         if (data.success && data.settings) {
           setKillSwitchActive(Boolean(data.settings.killSwitchActive));
+          setWholesalePricesEnabled(Boolean(data.settings.wholesalePricesEnabled));
+          setStockBonusEnabled(Boolean(data.settings.stockBonusEnabled));
         }
       })
       .catch(() => {});
@@ -78,29 +116,34 @@ export default function CartClient() {
       const activeEmail = (auth?.currentUser?.email || user?.email || userProfile?.email || '').trim().toLowerCase();
       const activeUid = auth?.currentUser?.uid || user?.uid || null;
 
-      fetch('/api/promocode/validate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ 
-          code: codeToVerify,
-          cartTotal: totalPrice,
-          userEmail: activeEmail,
-          userId: activeUid,
-          clientType: userProfile?.clientType || 'retail',
-        }),
-      })
-        .then((res) => res.json())
-        .then((data) => {
+      (async () => {
+        try {
+          const idToken = await (auth?.currentUser || user)?.getIdToken?.().catch(() => null);
+          const res = await fetch('/api/promocode/validate', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+            },
+            body: JSON.stringify({ 
+              code: codeToVerify,
+              cartTotal: totalPrice,
+              userEmail: activeEmail,
+              userId: activeUid,
+              clientType: (userProfile?.role === 'wholesale' && wholesalePricesEnabled) ? 'wholesale' : 'retail',
+            }),
+          });
+          const data = await res.json();
           if (data.valid) {
             setAppliedPromo(data);
           } else {
             sessionStorage.removeItem('koma_promocode');
             sessionStorage.removeItem('koma_test_promocode');
           }
-        })
-        .catch(() => {});
+        } catch {}
+      })();
     }
-  }, [user?.email, user?.uid, userProfile?.clientType, totalPrice]);
+  }, [user?.email, user?.uid, userProfile?.role, wholesalePricesEnabled, totalPrice]);
 
   // Reactive verification: when cart price changes, check if promo requirements are still met
   useEffect(() => {
@@ -139,15 +182,19 @@ export default function CartClient() {
 
     setIsApplyingPromo(true);
     try {
+      const idToken = await (auth?.currentUser || user)?.getIdToken?.().catch(() => null);
       const res = await fetch('/api/promocode/validate', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+        },
         body: JSON.stringify({ 
           code,
           cartTotal: totalPrice,
           userEmail: activeEmail,
           userId: activeUid,
-          clientType: userProfile?.clientType || 'retail',
+          clientType: (userProfile?.role === 'wholesale' && wholesalePricesEnabled) ? 'wholesale' : 'retail',
         }),
       });
       const data = await res.json();
@@ -391,7 +438,9 @@ export default function CartClient() {
             </div>
           )}
           <div className={`${styles.itemsList} ${cartGridColumns === 1 ? styles.grid1 : styles.grid2}`}>
-            {currentCartItems.map((item) => (
+            {currentCartItems.map((item) => {
+              const itemVisualStock = getVisualMaxStock(item.stock, stockBonusEnabled);
+              return (
               <div key={item.id} className={styles.cartItem}>
                 <Link href={`/product/${item.id}`} className={styles.itemImageWrapper}>
                   <Image
@@ -411,7 +460,7 @@ export default function CartClient() {
                   <div className={styles.itemMeta}>
                     OEM: {item.oem || item.article} | {item.brand}
                     {item.stock !== undefined && (
-                      <span> • В наличии: {item.stock > 0 ? item.stock + 5 : 0} шт.</span>
+                      <span> • В наличии: {itemVisualStock} шт.</span>
                     )}
                   </div>
                 </div>
@@ -433,7 +482,7 @@ export default function CartClient() {
                     <input 
                       type="number" 
                       min={1}
-                      max={item.stock !== undefined ? (item.stock > 0 ? item.stock + 5 : 0) : 999}
+                      max={itemVisualStock}
                       value={qtyInputs[item.id] !== undefined ? qtyInputs[item.id] : item.quantity}
                       aria-label="Количество"
                       onChange={(e) => {
@@ -444,7 +493,7 @@ export default function CartClient() {
                         }
                         const num = parseInt(raw, 10);
                         if (!isNaN(num)) {
-                          const maxStock = item.stock !== undefined ? (item.stock > 0 ? item.stock + 5 : 0) : 999;
+                          const maxStock = itemVisualStock;
                           if (num > maxStock) {
                             setQtyInputs(prev => ({ ...prev, [item.id]: String(maxStock) }));
                             updateQuantity(item.id, maxStock);
@@ -487,8 +536,8 @@ export default function CartClient() {
                         });
                         updateQuantity(item.id, item.quantity + 1);
                       }}
-                      disabled={item.stock !== undefined && item.quantity >= (item.stock > 0 ? item.stock + 5 : 0)}
-                      title={item.stock !== undefined && item.quantity >= (item.stock > 0 ? item.stock + 5 : 0) ? `Достигнут максимум на складе (${item.stock > 0 ? item.stock + 5 : 0} шт.)` : undefined}
+                      disabled={item.stock !== undefined && item.quantity >= itemVisualStock}
+                      title={item.stock !== undefined && item.quantity >= itemVisualStock ? `Достигнут максимум на складе (${itemVisualStock} шт.)` : undefined}
                       aria-label="Увеличить количество"
                     >+</button>
                   </div>
@@ -515,7 +564,8 @@ export default function CartClient() {
                   </div>
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
           
           {cartTotalPages > 1 && (

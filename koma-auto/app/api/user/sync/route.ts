@@ -32,7 +32,8 @@ export async function POST(request: Request) {
     const cleanEmail = String(email).trim().toLowerCase();
     const cleanName = fullName ? String(fullName).trim() : null;
     const cleanPhone = phone ? String(phone).trim() : null;
-    const cleanClientType = clientType ? String(clientType).trim() : 'retail';
+    // Zero-Trust: ignore untrusted clientType from request body; always derive from server role.
+    const cleanClientType = 'retail';
     const isDirector = String(userId) === 'ohwKkhkKHmdaI5CkbcGJcunNuID2' || cleanEmail === 'acooldumb123@gmail.com';
     // Zero-Trust: Wholesale can NEVER be self-assigned. All self-registered users are strictly 'customer', unless director.
     const desiredRole = isDirector ? 'director' : 'customer';
@@ -66,6 +67,7 @@ export async function POST(request: Request) {
       const currentRole = byId[0].role;
       const isProtectedRole = ['wholesale', 'courier', 'cashier', 'manager', 'director'].includes(currentRole);
       const finalRole = isDirector ? 'director' : (isProtectedRole ? currentRole : 'customer');
+      const derivedClientType = finalRole === 'wholesale' ? 'wholesale' : 'retail';
 
       const existingName = byId[0].full_name;
       const isExistingReal = Boolean(existingName && !isPlaceholderOrTestName(existingName));
@@ -83,7 +85,7 @@ export async function POST(request: Request) {
           full_name = ${finalName},
           phone = COALESCE(${cleanPhone}, phone),
           role = ${finalRole},
-          client_type = COALESCE(${cleanClientType}, client_type, 'retail'),
+          client_type = ${derivedClientType},
           updated_at = NOW()
         WHERE id = ${String(userId)};
       `;
@@ -129,26 +131,42 @@ export async function POST(request: Request) {
         ? (cleanName || existingName) 
         : (isIncomingReal && !isExistingReal ? cleanName : (cleanName || existingName));
 
-      // Re-link foreign keys to the new Firebase UID
-      try {
-        await client`UPDATE orders SET user_id = ${String(userId)} WHERE user_id = ${oldId};`;
-        await client`UPDATE role_activation_tokens SET used_by = ${String(userId)} WHERE used_by = ${oldId};`;
-        await client`UPDATE promocodes SET bound_user_id = ${String(userId)} WHERE bound_user_id = ${oldId};`;
-      } catch (fkErr) {
-        console.warn('[UserSync] FK relink warning:', fkErr);
-      }
+      const derivedClientType = finalRole === 'wholesale' ? 'wholesale' : 'retail';
+      const tempEmail = `__migrating__${oldId}__${cleanEmail}`;
 
-      await client`
-        UPDATE users
-        SET 
-          id = ${String(userId)},
-          full_name = ${finalName},
-          phone = COALESCE(${cleanPhone}, phone),
-          role = ${finalRole},
-          client_type = COALESCE(${cleanClientType}, client_type, 'retail'),
-          updated_at = NOW()
-        WHERE id = ${oldId};
-      `;
+      // Atomically swap UID without violating non-deferrable FKs or UNIQUE(email)
+      await client.begin(async (tx) => {
+        const sql = tx as unknown as NonNullable<typeof client>;
+        await sql`UPDATE users SET email = ${tempEmail} WHERE id = ${oldId};`;
+        await sql`
+          INSERT INTO users (
+            id, email, full_name, phone, role, client_type,
+            is_blocked, failed_code_attempts, blocked_until, created_at, updated_at
+          )
+          SELECT
+            ${String(userId)},
+            ${cleanEmail},
+            ${finalName},
+            COALESCE(${cleanPhone}, phone),
+            ${finalRole},
+            ${derivedClientType},
+            is_blocked,
+            failed_code_attempts,
+            blocked_until,
+            created_at,
+            NOW()
+          FROM users
+          WHERE id = ${oldId};
+        `;
+        await sql`UPDATE orders SET user_id = ${String(userId)} WHERE user_id = ${oldId};`;
+        await sql`UPDATE orders SET assigned_courier_id = ${String(userId)} WHERE assigned_courier_id = ${oldId};`;
+        await sql`UPDATE orders SET completed_by_user_id = ${String(userId)} WHERE completed_by_user_id = ${oldId};`;
+        await sql`UPDATE role_activation_tokens SET created_by = ${String(userId)} WHERE created_by = ${oldId};`;
+        await sql`UPDATE role_activation_tokens SET used_by = ${String(userId)} WHERE used_by = ${oldId};`;
+        await sql`UPDATE promocodes SET bound_user_id = ${String(userId)} WHERE bound_user_id = ${oldId};`;
+        await sql`UPDATE promocodes SET created_by = ${String(userId)} WHERE created_by = ${oldId};`;
+        await sql`DELETE FROM users WHERE id = ${oldId};`;
+      });
 
       // Authoritative propagation: Keep all customer orders in sync with the unified user name
       if (finalName && finalName !== 'Покупатель') {

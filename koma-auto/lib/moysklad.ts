@@ -1,4 +1,5 @@
 import { MoySkladListResponse, MoySkladProduct, MoySkladProductFolder } from './moysklad-types';
+import { extractMoySkladPrices, waitForMoySkladSlot } from './moysklad-pricing';
 import { Product, ProductVariant } from '../data/products';
 import {
   extractOemCode,
@@ -41,15 +42,19 @@ export async function fetchMoySklad<T>(path: string, options: RequestInit = {}):
     ...options.headers,
   };
 
-  let response = await fetch(url, {
-    ...options,
-    headers,
-  });
+  let response = await (async () => {
+    await waitForMoySkladSlot(250);
+    return fetch(url, {
+      ...options,
+      headers,
+    });
+  })();
 
   if (response.status === 429) {
     const retryMs = Number(response.headers.get('X-Lognex-Retry-TimeInterval')) || 2500;
     console.warn(`[MoySklad API 429] Rate limit hit. Waiting ${retryMs}ms before retrying...`);
     await new Promise((r) => setTimeout(r, retryMs));
+    await waitForMoySkladSlot(250);
     response = await fetch(url, {
       ...options,
       headers,
@@ -184,8 +189,8 @@ export async function getProductVariantsByOem(oem: string): Promise<MoySkladProd
     );
     const rows = res.rows || [];
     return rows.filter((r) => {
-      const p = r.salePrices?.[0]?.value ? r.salePrices[0].value / 100 : 0;
-      return p >= 500;
+      const { retailPrice } = extractMoySkladPrices(r.salePrices);
+      return retailPrice >= 500;
     });
   } catch (e) {
     return [];
@@ -239,18 +244,9 @@ export function mapMoySkladToProduct(msProduct: MoySkladProduct): Product {
   const brandInfo = normalizeBrand(supplierName, msProduct.code);
   const oem = extractOemCode(msProduct.code, msProduct.article, msProduct.name);
 
-  let price = 0;
-  if (msProduct.salePrices && msProduct.salePrices.length > 0) {
-    price = msProduct.salePrices[0].value / 100;
-  }
-
-  let oldPrice: number | undefined;
-  if (msProduct.salePrices && msProduct.salePrices.length > 1) {
-    const oldPriceValue = msProduct.salePrices[1].value / 100;
-    if (oldPriceValue > price) {
-      oldPrice = oldPriceValue;
-    }
-  }
+  const { retailPrice } = extractMoySkladPrices(msProduct.salePrices);
+  const price = retailPrice;
+  const oldPrice: number | undefined = undefined;
 
   // Stock from 1 ярус Подвал
   const stock = msProduct.stock || 0;

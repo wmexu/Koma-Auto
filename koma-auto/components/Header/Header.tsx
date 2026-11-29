@@ -36,6 +36,15 @@ export default function Header() {
   useEffect(() => {
     setIsMounted(true);
 
+    fetch('/api/admin/settings')
+      .then((r) => r.json())
+      .then((d) => {
+        if (d?.success && d?.settings) {
+          useCartStore.getState().setStockBonusEnabled(Boolean(d.settings.stockBonusEnabled));
+        }
+      })
+      .catch(() => {});
+
     // Initial visual name hydration from localStorage to eliminate 2-3s blank/spinner delay on reload
     try {
       const savedVisualName = localStorage.getItem('koma_cached_user_name');
@@ -83,10 +92,14 @@ export default function Header() {
         setProfileLoading(true);
         setProfileLoaded(false);
 
-        // Immediate authoritative sync to PostgreSQL
+        // Immediate authoritative sync & HttpOnly SSR session cookie issuance
         if (currentUser.email) {
-          currentUser.getIdToken().then(idToken => {
+          currentUser.getIdToken().then(async (idToken) => {
             if (!idToken) return;
+            await fetch('/api/auth/session', {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${idToken}` },
+            }).catch(() => {});
             fetch('/api/user/sync', {
               method: 'POST',
               headers: {
@@ -113,7 +126,13 @@ export default function Header() {
           // Verify authoritative role from Postgres
           try {
             const idToken = await currentUser.getIdToken().catch(() => null);
-            
+            if (idToken) {
+              await fetch('/api/auth/session', {
+                method: 'POST',
+                headers: { Authorization: `Bearer ${idToken}` },
+              }).catch(() => {});
+            }
+
             // Sync user record to PostgreSQL database
             if (currentUser.email) {
               const hasExplicitProfileName = Boolean(profile?.name && profile.name.trim().length > 0 && profile.name !== 'Покупатель');
@@ -129,7 +148,7 @@ export default function Header() {
                   email: currentUser.email,
                   fullName: profile?.name || (currentUser.displayName && !currentUser.displayName.includes('@') ? currentUser.displayName : null),
                   phone: profile?.phone || currentUser.phoneNumber || null,
-                  clientType: profile?.clientType || 'retail',
+                  clientType: 'retail',
                   isExplicitUpdate: hasExplicitProfileName,
                 }),
               }).catch(syncErr => console.warn('[UserSync] Background sync error:', syncErr));
@@ -143,10 +162,14 @@ export default function Header() {
             });
             let dbFullName: string | null = null;
             let dbRole: string | null = null;
+            let dbClientType: 'retail' | 'wholesale' = 'retail';
+            let dbWholesalePricesEnabled = false;
             if (roleRes.ok) {
               const roleData = await roleRes.json();
               dbFullName = roleData.fullName || null;
               dbRole = roleData.role || null;
+              dbClientType = roleData.clientType === 'wholesale' || dbRole === 'wholesale' ? 'wholesale' : 'retail';
+              dbWholesalePricesEnabled = Boolean(roleData.wholesalePricesEnabled);
             }
 
             // Unify: If user document in Firestore does not exist yet or profile is null,
@@ -158,15 +181,18 @@ export default function Header() {
                 email: currentUser.email || '',
                 dob: '',
                 role: dbRole || 'customer',
-                clientType: 'retail',
+                clientType: dbClientType,
+                wholesalePricesEnabled: dbWholesalePricesEnabled,
                 createdAt: new Date().toISOString(),
               };
               setDoc(doc(db, 'users', currentUser.uid), profile, { merge: true }).catch(() => {});
             } else {
               if (dbRole) {
                 profile.role = dbRole;
-                setDoc(doc(db, 'users', currentUser.uid), { role: dbRole }, { merge: true }).catch(() => {});
+                profile.clientType = dbClientType;
+                setDoc(doc(db, 'users', currentUser.uid), { role: dbRole, clientType: dbClientType }, { merge: true }).catch(() => {});
               }
+              profile.wholesalePricesEnabled = dbWholesalePricesEnabled;
               const isTestName = dbFullName && (
                 dbFullName === 'Покупатель' ||
                 dbFullName.toLowerCase().includes('тестовый заказ') ||
@@ -205,6 +231,7 @@ export default function Header() {
         setUserProfile(null);
         setCachedVisualName(null);
         try { localStorage.removeItem('koma_cached_user_name'); } catch {}
+        fetch('/api/auth/session', { method: 'DELETE' }).catch(() => {});
       }
 
       setAuthLoading(false);

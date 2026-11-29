@@ -72,6 +72,24 @@ export async function isKillSwitchActive(): Promise<boolean> {
 }
 
 /**
+ * Returns true only when the director has enabled wholesale pricing site-wide.
+ * Defaults to false so wholesale accounts see retail prices until explicitly activated.
+ */
+export async function isWholesalePricesEnabled(): Promise<boolean> {
+  const val = await getSystemSetting<boolean>('wholesale_prices_enabled', false);
+  return val === true;
+}
+
+/**
+ * Returns true only when the director has enabled the +5 visual stock bonus.
+ * Defaults to false so customers see actual warehouse stock counts.
+ */
+export async function isStockBonusEnabled(): Promise<boolean> {
+  const val = await getSystemSetting<boolean>('stock_bonus_enabled', false);
+  return val === true;
+}
+
+/**
  * Returns active warehouse info
  */
 export async function getActiveWarehouse(): Promise<{ id: string; name: string }> {

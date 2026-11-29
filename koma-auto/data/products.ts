@@ -8,6 +8,8 @@ export interface ProductVariant {
   tier: number;
   price: number;
   oldPrice?: number;
+  retailPrice?: number;
+  isSale?: boolean;
   stock: number;
   inStock: boolean;
   image?: string;
@@ -27,6 +29,8 @@ export interface Product {
   minPrice?: number;
   maxPrice?: number;
   oldPrice?: number;
+  retailPrice?: number;
+  isSale?: boolean;
   stock?: number;
   inStock: boolean;
   category: string;

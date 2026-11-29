@@ -97,22 +97,20 @@ export default function SyncProvider() {
             mergedFavIds = new Set(fbFavs);
           }
 
-          const missingIds = new Set<string>();
           const combinedCartIds = Array.from(mergedCartIds);
           const combinedFavIds = Array.from(mergedFavIds);
-
-          [...combinedCartIds, ...combinedFavIds].forEach(id => {
-            if (!localCart.some(i => i.id === id) && !localFavs.some(i => i.id === id)) {
-              missingIds.add(id);
-            }
-          });
+          const allIds = Array.from(new Set([...combinedCartIds, ...combinedFavIds]));
 
           let fetchedProducts: Product[] = [];
-          if (missingIds.size > 0) {
+          if (allIds.length > 0) {
+            const idToken = await user.getIdToken().catch(() => null);
             const res = await fetch('/api/products/batch', {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ ids: Array.from(missingIds) }),
+              headers: {
+                'Content-Type': 'application/json',
+                ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+              },
+              body: JSON.stringify({ ids: allIds }),
             });
             if (res.ok) {
               fetchedProducts = await res.json();
@@ -125,17 +123,17 @@ export default function SyncProvider() {
           }
 
           const getFullProduct = (id: string) => {
-            return localCart.find(i => i.id === id) || 
-                   localFavs.find(i => i.id === id) || 
-                   fetchedProducts.find(i => i.id === id);
+            return fetchedProducts.find(i => i.id === id) ||
+                   localCart.find(i => i.id === id) ||
+                   localFavs.find(i => i.id === id);
           };
 
           const finalCart = combinedCartIds.map(id => {
             const p = getFullProduct(id);
-            return (p && p.price >= 500) ? { ...p, quantity: cartMap.get(id)! } : null;
+            return (p && (p.retailPrice ?? p.price) >= 500 && p.price > 0) ? { ...p, quantity: cartMap.get(id)! } : null;
           }).filter(Boolean) as any[];
 
-          const finalFavs = combinedFavIds.map(id => getFullProduct(id)).filter((p): p is Product => Boolean(p && p.price >= 500));
+          const finalFavs = combinedFavIds.map(id => getFullProduct(id)).filter((p): p is Product => Boolean(p && (p.retailPrice ?? p.price) >= 500 && p.price > 0));
 
           // Prevent subscriber loop
           isSyncing.current = true;

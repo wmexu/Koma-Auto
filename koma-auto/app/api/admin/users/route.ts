@@ -103,11 +103,11 @@ export async function PATCH(request: Request) {
       return NextResponse.json({ error: 'Недопустимая роль' }, { status: 400 });
     }
 
-    // Role boundaries: Manager can only assign customer, wholesale, courier, cashier
+    // Role boundaries: Manager can only assign customer, wholesale, courier
     if (auth.user?.role === 'manager') {
-      if (!['customer', 'wholesale', 'courier', 'cashier'].includes(newRole)) {
+      if (!['customer', 'wholesale', 'courier'].includes(newRole)) {
         return NextResponse.json({ 
-          error: 'Запрещено: менеджер может назначать только роли: Розничный, Оптовый, Курьер, Кассир' 
+          error: 'Запрещено: менеджер может назначать только роли: Розничный, Оптовый, Курьер' 
         }, { status: 403 });
       }
     }
@@ -139,16 +139,21 @@ export async function PATCH(request: Request) {
       }, { status: 403 });
     }
 
-    if (auth.user?.role === 'manager' && (target.role === 'manager' || target.role === 'director')) {
+    if (
+      auth.user?.role === 'manager' &&
+      !['customer', 'wholesale', 'courier'].includes(target.role || 'customer')
+    ) {
       return NextResponse.json({ 
-        error: 'Запрещено: менеджер не может изменять роль управляющего персонала' 
+        error: 'Запрещено: менеджер может менять роли только обычным клиентам, оптовикам и курьерам' 
       }, { status: 403 });
     }
+
+    const nextClientType = newRole === 'wholesale' ? 'wholesale' : 'retail';
 
     // Update user role in Neon PostgreSQL Single Source of Truth
     await client`
       UPDATE users
-      SET role = ${newRole}, updated_at = NOW()
+      SET role = ${newRole}, client_type = ${nextClientType}, updated_at = NOW()
       WHERE id = ${target.id};
     `;
 

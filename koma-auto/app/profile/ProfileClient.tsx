@@ -286,7 +286,6 @@ export default function ProfileClient() {
         },
         body: JSON.stringify({
           userId: user.uid,
-          targetClientType: userProfile.clientType === 'wholesale' ? 'wholesale' : 'retail',
         }),
       });
 
@@ -296,7 +295,7 @@ export default function ProfileClient() {
       }
 
       const updatedRole = data.role || 'customer';
-      const updatedClientType = data.clientType || 'retail';
+      const updatedClientType = 'retail';
       const newProf = {
         ...userProfile,
         role: updatedRole,
@@ -456,7 +455,8 @@ export default function ProfileClient() {
           name: name || '',
           email: user.email,
           dob: dob || '',
-          clientType: clientType || 'retail',
+          role: 'customer',
+          clientType: 'retail',
           createdAt: new Date().toISOString()
         };
 
@@ -492,7 +492,7 @@ export default function ProfileClient() {
               email: user.email,
               fullName: name || '',
               phone: user.phoneNumber || null,
-              clientType: clientType || 'retail',
+              clientType: 'retail',
               isExplicitUpdate: true,
             }),
           });
@@ -644,11 +644,11 @@ export default function ProfileClient() {
     if (!user) return;
     setEditName(userProfile?.name || (user.displayName && !user.displayName.includes('@') ? user.displayName : '') || '');
     setEditDob(userProfile?.dob || '');
-    const isStaff = Boolean(userProfile?.role && ['director', 'manager', 'courier'].includes(userProfile.role as any));
+    const isStaff = Boolean(userProfile?.role && ['director', 'manager', 'cashier', 'courier'].includes(userProfile.role as any));
     if (isStaff) {
       setEditClientType(userProfile!.role!);
     } else {
-      setEditClientType(userProfile?.clientType || 'retail');
+      setEditClientType(userProfile?.role === 'wholesale' ? 'wholesale' : 'retail');
     }
     setStaffTokenInput('');
     setIsEditModalOpen(true);
@@ -690,23 +690,26 @@ export default function ProfileClient() {
         await updateProfile(user, { displayName: editName });
       }
 
-      const isCurrentStaff = Boolean(userProfile.role && ['director', 'manager', 'courier'].includes(userProfile.role));
+      const isCurrentStaff = Boolean(userProfile.role && ['director', 'manager', 'cashier', 'courier'].includes(userProfile.role));
       let newRole = userProfile.role || 'customer';
-      let newClientType = editClientType;
+      let newClientType = newRole === 'wholesale' ? 'wholesale' : 'retail';
 
-      // If a staff member chose to switch back to retail or wholesale
-      if (isCurrentStaff && (editClientType === 'retail' || editClientType === 'wholesale')) {
+      // If a staff member chose to switch back to retail buyer (never wholesale self-assign)
+      if (isCurrentStaff && editClientType === 'retail') {
         const idToken = await user.getIdToken().catch(() => null);
-        await fetch('/api/user/role/deactivate', {
+        const deactRes = await fetch('/api/user/role/deactivate', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             'x-user-id': user.uid,
             ...(idToken ? { 'authorization': `Bearer ${idToken}` } : {}),
           },
-          body: JSON.stringify({ userId: user.uid, targetClientType: editClientType }),
+          body: JSON.stringify({ userId: user.uid }),
         });
-        newRole = editClientType === 'wholesale' ? 'wholesale' : 'customer';
+        if (deactRes.ok) {
+          newRole = 'customer';
+          newClientType = 'retail';
+        }
       }
 
       const updatedProfile = {
@@ -1022,7 +1025,7 @@ export default function ProfileClient() {
                       <span className={styles.badgeManager}>Менеджер</span>
                     ) : userProfile?.role === 'courier' ? (
                       <span className={styles.badgeCourier}>Курьер</span>
-                    ) : userProfile?.clientType === 'wholesale' ? (
+                    ) : userProfile?.role === 'wholesale' ? (
                       <span className={styles.badgeWholesale}>Оптовый клиент</span>
                     ) : (
                       <span className={styles.badgeRetail}>Розничный клиент</span>
@@ -1190,7 +1193,7 @@ export default function ProfileClient() {
 
                 <div className={styles.inputGroup}>
                   <label htmlFor="edit-clientType" className={styles.label}>Укажите тип клиента:</label>
-                  {Boolean(userProfile?.role && ['director', 'manager', 'courier'].includes(userProfile.role as any)) ? (
+                  {Boolean(userProfile?.role && ['director', 'manager', 'cashier', 'courier'].includes(userProfile.role as any)) ? (
                     <>
                       <select
                         id="edit-clientType"
@@ -1224,7 +1227,11 @@ export default function ProfileClient() {
                         onChange={(e) => setEditClientType(e.target.value)}
                         className={styles.select}
                       >
-                        <option value="retail">Розничный клиент</option>
+                        {userProfile?.role === 'wholesale' ? (
+                          <option value="wholesale">Оптовый клиент</option>
+                        ) : (
+                          <option value="retail">Розничный клиент</option>
+                        )}
                         <option value="staff_code">Ввести шифр сотрудника</option>
                       </select>
 

@@ -8,6 +8,7 @@ export interface UserProfile {
   dob: string;
   clientType: string;
   role?: 'customer' | 'wholesale' | 'courier' | 'manager' | 'director' | string;
+  wholesalePricesEnabled?: boolean;
   createdAt: string;
 }
 

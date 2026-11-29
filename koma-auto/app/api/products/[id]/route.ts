@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { getAuthenticatedUserFromRequest } from '@/lib/auth-session';
 import { getProductByIdFromDb } from '@/lib/products-db';
 import { products as fallbackProducts } from '@/data/products';
 
@@ -13,15 +14,21 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
       return NextResponse.json({ error: 'Invalid product id' }, { status: 400 });
     }
 
+    const viewer = await getAuthenticatedUserFromRequest(request);
+    const isWholesale = Boolean(viewer?.isWholesale);
+
     // 1. High-speed database lookup (<15ms) - Neon Postgres is Single Source of Truth
     // Zero MoySklad rate limit consumption: protects MoySklad from DDoS/flooding
     try {
-      const dbProduct = await getProductByIdFromDb(id);
+      const dbProduct = await getProductByIdFromDb(id, isWholesale);
       if (dbProduct) {
-        if (dbProduct.price < 500 && (!dbProduct.variants || dbProduct.variants.length === 0)) {
+        if ((dbProduct.retailPrice ?? dbProduct.price) < 500 && (!dbProduct.variants || dbProduct.variants.length === 0)) {
           return NextResponse.json({ error: 'Product not available' }, { status: 404 });
         }
-        return NextResponse.json(dbProduct);
+        return NextResponse.json(
+          dbProduct,
+          isWholesale ? { headers: { 'Cache-Control': 'private, no-store' } } : undefined
+        );
       }
     } catch (dbErr) {
       console.error('[Product API] Neon DB lookup error:', dbErr);

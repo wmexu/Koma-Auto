@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { getAuthenticatedUserFromRequest } from '@/lib/auth-session';
 import { products as fallbackProducts } from '@/data/products';
 import { getProductsFromDb } from '@/lib/products-db';
 
@@ -13,6 +14,9 @@ export async function GET(request: Request) {
     const category = searchParams.get('category') || undefined;
     const search = searchParams.get('search') || undefined;
 
+    const viewer = await getAuthenticatedUserFromRequest(request);
+    const isWholesale = Boolean(viewer?.isWholesale);
+
     // 1. High-speed database layer (<15ms) - Single Source of Truth
     // Zero MoySklad rate limit consumption: protects MoySklad from DDoS/flooding
     try {
@@ -22,10 +26,14 @@ export async function GET(request: Request) {
         search,
         category,
         inStockOnly,
+        isWholesale,
       });
 
       if (dbResult !== null) {
-        return NextResponse.json(dbResult);
+        return NextResponse.json(
+          dbResult,
+          isWholesale ? { headers: { 'Cache-Control': 'private, no-store' } } : undefined
+        );
       }
     } catch (dbErr) {
       console.error('[Products API] DB lookup error:', dbErr);

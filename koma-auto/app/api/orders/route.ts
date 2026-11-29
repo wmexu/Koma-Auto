@@ -1,4 +1,6 @@
 import { NextResponse } from 'next/server';
+import { getAuthenticatedUserFromRequest } from '@/lib/auth-session';
+import { computeServerOrderQuote } from '@/lib/pricing';
 import { db } from '@/lib/firebase';
 import { doc, getDoc, setDoc, updateDoc, collection, query, where, getDocs } from 'firebase/firestore';
 import { Order, OrderStatus } from '@/lib/order-types';
@@ -83,8 +85,26 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'Некорректные данные заказа' }, { status: 400 });
     }
 
+    const viewer = await getAuthenticatedUserFromRequest(request);
+    if (viewer?.isBlocked) {
+      return NextResponse.json({ error: 'Аккаунт заблокирован' }, { status: 403 });
+    }
+
+    const claimedUserId = order.userId || order.userAccountDetails?.uid || null;
+    if (
+      claimedUserId &&
+      (!viewer || (String(claimedUserId) !== viewer.uid && !['director', 'manager'].includes(viewer.role)))
+    ) {
+      return NextResponse.json(
+        { error: 'Требуется авторизация для оформления заказа' },
+        { status: viewer ? 403 : 401 }
+      );
+    }
+    const trustedUserId = viewer?.uid || null;
+    const isWholesale = Boolean(viewer?.isWholesale);
+
     // Double-click debounce / deduplication guard
-    const orderDedupeHash = `${order.customer?.phone || ''}_${order.amount || 0}_${Array.isArray(order.items) ? order.items.length : 0}`;
+    const orderDedupeHash = `${viewer?.uid || 'guest'}_${order.customer?.phone || ''}_${order.amount || 0}_${Array.isArray(order.items) ? order.items.length : 0}`;
     const lastTimestamp = clientEntry.timestamps[clientEntry.timestamps.length - 1] || 0;
     if (
       clientEntry.lastOrderHash === orderDedupeHash &&
@@ -99,134 +119,126 @@ export async function POST(request: Request) {
     clientEntry.lastOrderHash = orderDedupeHash;
 
     // Strict Financial Security: On creation, orders MUST ALWAYS have status 'pending'
-    // A client can never inject or bypass payment by sending { status: 'paid' }
+    // A client can never inject or bypass payment by sending { status: 'paid' } or { paymentStatus: 'paid' }
     order.status = 'pending';
+    (order as any).paymentStatus = 'pending';
     order.notificationSent = false;
     order.pickupCode = getOrderPickupCode(order.id, order.pickupCode);
+    order.userId = trustedUserId;
+    if (order.userAccountDetails && trustedUserId) {
+      order.userAccountDetails = {
+        ...order.userAccountDetails,
+        uid: trustedUserId,
+        email: viewer?.email || order.userAccountDetails.email,
+      };
+    } else if (!trustedUserId) {
+      order.userAccountDetails = null;
+    }
 
-    // 1. Guaranteed Immediate Insert into Neon PostgreSQL for CRM Staff (STEP 1: NEVER BLOCKED BY EXTERNAL SERVICES)
+    // 1. Authoritative Server Quote & Neon PostgreSQL Persist
     if (isDbConfigured() && client) {
       try {
         const orderId = String(order.id);
-        const orderUserId = order.userId || order.userAccountDetails?.uid || null;
-        const customerEmail = (order.customer?.email || order.userAccountDetails?.email || `customer_${orderId}@koma.kz`).toLowerCase().trim();
+        const customerEmail = (viewer?.email || order.customer?.email || order.userAccountDetails?.email || `customer_${orderId}@koma.kz`).toLowerCase().trim();
         const customerName = order.customer?.name || order.userAccountDetails?.displayName || 'Покупатель';
         const customerPhone = order.customer?.phone || '';
 
-        // Server-Side Promocode Re-Verification & Atomic Discount Enforcement
-        if (order.promoCode && typeof order.promoCode === 'string') {
-          try {
-            const testPromo = getTestPromoConfig(order.promoCode);
-            if (testPromo) {
-              order.itemsPrice = testPromo.targetPrice;
-              order.deliveryCost = 0;
-              order.amount = testPromo.targetPrice;
-            } else {
-              const promoRows = await client`
-                SELECT 
-                  id, code, type, value, min_cart_total, max_cart_total, max_discount,
-                  is_active, bound_emails, bound_user_id, usage_limit, used_count
-                FROM promocodes
-                WHERE LOWER(code) = LOWER(${order.promoCode.trim()}) AND is_active = true
-                LIMIT 1;
-              `;
-            if (promoRows && promoRows.length > 0) {
-              const p = promoRows[0];
-              const calculatedRawItems = Array.isArray(order.items)
-                ? order.items.reduce((sum, item) => sum + (Number(item.price) || 0) * (Number(item.quantity) || 1), 0)
-                : Number(order.itemsPrice) || 0;
-
-              const minCart = Number(p.min_cart_total) || 0;
-              const maxCart = p.max_cart_total ? Number(p.max_cart_total) : null;
-              const meetsMin = calculatedRawItems >= minCart;
-              const meetsMax = !maxCart || calculatedRawItems <= maxCart;
-              const notExhausted = !p.usage_limit || Number(p.used_count) < Number(p.usage_limit);
-
-              const boundEmails: string[] = Array.isArray(p.bound_emails)
-                ? p.bound_emails.map((e: any) => String(e).toLowerCase().trim())
-                : [];
-              const emailAllowed = boundEmails.length === 0 || boundEmails.includes(customerEmail);
-
-              if (meetsMin && meetsMax && notExhausted && emailAllowed) {
-                let discount = 0;
-                if (p.type === 'percent') {
-                  discount = Math.round((calculatedRawItems * Number(p.value)) / 100);
-                  if (p.max_discount && discount > Number(p.max_discount)) {
-                    discount = Number(p.max_discount);
-                  }
-                } else {
-                  discount = Math.min(calculatedRawItems, Number(p.value));
-                }
-
-                const itemsAfterDiscount = Math.max(0, calculatedRawItems - discount);
-                order.itemsPrice = itemsAfterDiscount;
-                order.amount = itemsAfterDiscount + (Number(order.deliveryCost) || 0);
-
-                await client`
-                  UPDATE promocodes 
-                  SET used_count = used_count + 1 
-                  WHERE id = ${p.id};
-                `;
-              }
-            }
-          }
-          } catch (promoErr) {
-            console.warn('[Orders POST] Server promocode verification notice:', promoErr);
-          }
-        }
-
-        const linkedUserId = await resolveAndEnsureUserId(
-          orderUserId,
-          customerEmail,
-          customerName,
-          customerPhone
-        );
-
-        const paymentStatusToInsert = order.paymentMethod === 'kaspi_pay'
-          ? ((order as any).paymentStatus || 'pending')
-          : ((order.status as any) === 'paid' || (order as any).paymentStatus === 'paid' ? 'paid' : 'pending');
-
-        const validCreatedAtIso = order.createdAt && !isNaN(new Date(order.createdAt).getTime())
-          ? new Date(order.createdAt).toISOString()
-          : new Date().toISOString();
-
-        await client`
-          INSERT INTO orders (
-            id, invoice_id, user_id, amount, items_price, delivery_cost,
-            delivery_method, payment_method, payment_status, fulfillment_status,
-            customer_name, customer_phone, customer_email, kaspi_phone,
-            delivery_address, city, items, warehouse_id, created_at, updated_at
-          ) VALUES (
-            ${orderId},
-            ${order.invoiceId || orderId},
-            ${linkedUserId},
-            ${Number(order.amount) || 0},
-            ${Number(order.itemsPrice) || Number(order.amount) || 0},
-            ${Number(order.deliveryCost) || 0},
-            ${order.deliveryMethod || 'pickup'},
-            ${order.paymentMethod || 'online'},
-            ${paymentStatusToInsert},
-            ${order.fulfillmentStatus || 'assembling'},
-            ${customerName},
-            ${customerPhone},
-            ${customerEmail},
-            ${order.kaspiPhone || null},
-            ${order.address || ''},
-            ${order.city || 'Алматы'},
-            ${JSON.stringify(order.items || [])}::jsonb,
-            'car_city_podval',
-            ${validCreatedAtIso}::timestamptz,
-            NOW()
-          )
-          ON CONFLICT (id) DO UPDATE SET
-            payment_status = EXCLUDED.payment_status,
-            fulfillment_status = EXCLUDED.fulfillment_status,
-            amount = EXCLUDED.amount,
-            items_price = EXCLUDED.items_price,
-            items = EXCLUDED.items,
-            kaspi_phone = COALESCE(EXCLUDED.kaspi_phone, orders.kaspi_phone),
-            updated_at = NOW();
+        const existingRows = await client`
+          SELECT id, payment_method, payment_status, amount, items_price, delivery_cost, pricing_tier, items, user_id
+          FROM orders
+          WHERE id = ${orderId}
+          LIMIT 1;
         `;
+        const existingOrder = existingRows && existingRows.length > 0 ? existingRows[0] : null;
+
+        if (existingOrder && (existingOrder.payment_method === 'online' || existingOrder.payment_status === 'paid')) {
+          // Do not let client POST overwrite an existing online/paid order's authoritative server totals or double-count promos
+          order.amount = Number(existingOrder.amount) || order.amount;
+          order.itemsPrice = Number(existingOrder.items_price) || order.itemsPrice;
+          order.deliveryCost = Number(existingOrder.delivery_cost) || 0;
+          order.pricingTier = existingOrder.pricing_tier === 'wholesale' ? 'wholesale' : 'retail';
+          if (Array.isArray(existingOrder.items)) {
+            order.items = existingOrder.items;
+          }
+        } else {
+          const quote = await computeServerOrderQuote({
+            items: Array.isArray(order.items) ? order.items : [],
+            promoCode: order.promoCode,
+            deliveryMethod: order.deliveryMethod || 'pickup',
+            city: order.city || 'Алматы',
+            isWholesale,
+            callerUid: trustedUserId,
+            callerEmail: customerEmail,
+          });
+
+          if (!quote.valid) {
+            return NextResponse.json(
+              { error: quote.error || 'Невозможно оформить заказ' },
+              { status: quote.status || 400 }
+            );
+          }
+
+          order.items = quote.items;
+          order.itemsPrice = quote.itemsPriceAfterDiscount;
+          order.deliveryCost = quote.deliveryCost;
+          order.amount = quote.finalAmount;
+          order.pricingTier = quote.pricingTier;
+          order.isTestOrder = quote.isTestOrder;
+          order.promoCode = quote.promoCode || (quote.isTestOrder ? order.promoCode : undefined);
+
+          if (quote.promoId && order.paymentMethod !== 'online') {
+            await client`
+              UPDATE promocodes
+              SET used_count = used_count + 1
+              WHERE id = ${quote.promoId} AND (usage_limit IS NULL OR used_count < usage_limit);
+            `;
+          }
+
+          const linkedUserId = await resolveAndEnsureUserId(
+            trustedUserId,
+            customerEmail,
+            customerName,
+            customerPhone
+          );
+
+          const validCreatedAtIso = order.createdAt && !isNaN(new Date(order.createdAt).getTime())
+            ? new Date(order.createdAt).toISOString()
+            : new Date().toISOString();
+
+          await client`
+            INSERT INTO orders (
+              id, invoice_id, user_id, amount, items_price, delivery_cost,
+              delivery_method, payment_method, payment_status, fulfillment_status,
+              customer_name, customer_phone, customer_email, kaspi_phone,
+              delivery_address, city, items, warehouse_id, pricing_tier, created_at, updated_at
+            ) VALUES (
+              ${orderId},
+              ${order.invoiceId || orderId},
+              ${linkedUserId},
+              ${quote.finalAmount},
+              ${quote.itemsPriceAfterDiscount},
+              ${quote.deliveryCost},
+              ${order.deliveryMethod || 'pickup'},
+              ${order.paymentMethod || 'online'},
+              'pending',
+              ${order.fulfillmentStatus || 'assembling'},
+              ${customerName},
+              ${customerPhone},
+              ${customerEmail},
+              ${order.kaspiPhone || null},
+              ${order.address || ''},
+              ${order.city || 'Алматы'},
+              ${JSON.stringify(quote.items)}::jsonb,
+              'car_city_podval',
+              ${quote.pricingTier},
+              ${validCreatedAtIso}::timestamptz,
+              NOW()
+            )
+            ON CONFLICT (id) DO UPDATE SET
+              kaspi_phone = COALESCE(EXCLUDED.kaspi_phone, orders.kaspi_phone),
+              updated_at = NOW();
+          `;
+        }
       } catch (neonErr: any) {
         console.error('[Orders POST] Neon order insert error:', neonErr);
         return NextResponse.json(
@@ -548,6 +560,7 @@ export async function PATCH(request: Request) {
                   amount: epayCheck.amount || Number(r.amount) || 0,
                   itemsPrice: Number(r.items_price) || Number(r.amount) || 0,
                   deliveryCost: Number(r.delivery_cost) || 0,
+                  pricingTier: r.pricing_tier === 'wholesale' ? 'wholesale' : 'retail',
                   deliveryMethod: (r.delivery_method as any) || 'pickup',
                   address: r.delivery_address || 'Самовывоз: Car City',
                   city: r.city || 'Алматы',
@@ -655,6 +668,7 @@ export async function PATCH(request: Request) {
           const ordDeliveryMethod = ord?.deliveryMethod || 'pickup';
           const ordAddress = ord?.address || 'Самовывоз: г. Алматы, Car City 1 ярус Подвал';
           const ordCity = ord?.city || 'Алматы';
+          const ordPricingTier = ord?.pricingTier === 'wholesale' ? 'wholesale' : 'retail';
           const ordItems = JSON.stringify(ord?.items || []);
 
           await client`
@@ -662,7 +676,7 @@ export async function PATCH(request: Request) {
               id, invoice_id, user_id, amount, items_price, delivery_cost,
               delivery_method, payment_method, payment_status, fulfillment_status,
               customer_name, customer_phone, customer_email, delivery_address, city,
-              items, warehouse_id, created_at, updated_at
+              items, warehouse_id, pricing_tier, created_at, updated_at
             ) VALUES (
               ${orderId},
               ${orderId},
@@ -681,6 +695,7 @@ export async function PATCH(request: Request) {
               ${ordCity},
               ${ordItems}::jsonb,
               'car_city_podval',
+              ${ordPricingTier},
               NOW(),
               NOW()
             )

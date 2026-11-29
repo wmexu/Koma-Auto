@@ -139,6 +139,7 @@ async function run() {
       id VARCHAR(255) PRIMARY KEY,
       title TEXT NOT NULL,
       price NUMERIC NOT NULL,
+      wholesale_price NUMERIC,
       old_price NUMERIC,
       stock_quantity INTEGER NOT NULL DEFAULT 0,
       in_stock BOOLEAN NOT NULL DEFAULT false,
@@ -220,8 +221,21 @@ async function run() {
           else if (/sangsin|hi-q/i.test(p.name)) brand = 'Sangsin';
         }
 
-        const priceVal = p.salePrices?.[0]?.value ? p.salePrices[0].value / 100 : 0;
-        const oldPriceVal = p.salePrices?.[1]?.value ? p.salePrices[1].value / 100 : null;
+        const retailEntry =
+          p.salePrices?.find((sp) => {
+            const id = sp.priceType?.id || sp.priceType?.meta?.href?.split('/').pop();
+            const nm = (sp.priceType?.name || '').toLowerCase();
+            return id === '790c0464-4aa7-11f1-0a80-1ac70019f4b6' || nm === 'цена розничная' || nm === 'цена продажи';
+          }) || p.salePrices?.[0];
+        const wholesaleEntry = p.salePrices?.find((sp) => {
+          const id = sp.priceType?.id || sp.priceType?.meta?.href?.split('/').pop();
+          const nm = (sp.priceType?.name || '').toLowerCase();
+          return id === '8300595d-4e94-11f1-0a80-06380004a34a' || nm === 'цена оптовая';
+        });
+        const priceVal = retailEntry?.value ? Math.round(retailEntry.value / 100) : 0;
+        const rawWholesale = wholesaleEntry?.value ? Math.round(wholesaleEntry.value / 100) : 0;
+        const wholesaleVal = rawWholesale > 0 ? rawWholesale : null;
+        const oldPriceVal = null;
 
         // Stock quantity (estimated from availability)
         const inStock = priceVal >= 500;
@@ -247,6 +261,7 @@ async function run() {
           id: p.id,
           title: p.name,
           price: priceVal,
+          wholesale_price: wholesaleVal,
           old_price: oldPriceVal,
           stock_quantity: stockQuantity,
           in_stock: inStock,
@@ -272,6 +287,7 @@ async function run() {
         ON CONFLICT (id) DO UPDATE SET
           title = EXCLUDED.title,
           price = EXCLUDED.price,
+          wholesale_price = EXCLUDED.wholesale_price,
           old_price = EXCLUDED.old_price,
           stock_quantity = EXCLUDED.stock_quantity,
           in_stock = EXCLUDED.in_stock,

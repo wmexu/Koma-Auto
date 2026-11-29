@@ -398,6 +398,7 @@ export async function PATCH(request: Request) {
             amount: Number(ord.amount),
             itemsPrice: Number(ord.items_price),
             deliveryCost: Number(ord.delivery_cost),
+            pricingTier: ord.pricing_tier === 'wholesale' ? 'wholesale' : 'retail',
             deliveryMethod: ord.delivery_method,
             paymentMethod: ord.payment_method,
             status: 'paid',

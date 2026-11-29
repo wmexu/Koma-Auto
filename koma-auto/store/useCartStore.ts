@@ -6,13 +6,16 @@ export interface CartItem extends Product {
   quantity: number;
 }
 
-const getVisualMaxStock = (stock?: number): number => {
+export const getVisualMaxStock = (stock?: number, stockBonusEnabled = false): number => {
   if (stock === undefined || stock === null) return 999;
-  return stock > 0 ? stock + 5 : 0;
+  if (stock <= 0) return 0;
+  return stockBonusEnabled ? stock + 5 : stock;
 };
 
 interface CartState {
   items: CartItem[];
+  stockBonusEnabled: boolean;
+  setStockBonusEnabled: (enabled: boolean) => void;
   addItem: (product: Product, quantity?: number) => void;
   removeItem: (productId: string) => void;
   updateQuantity: (productId: string, quantity: number) => void;
@@ -26,12 +29,14 @@ export const useCartStore = create<CartState>()(
   persist(
     (set, get) => ({
       items: [],
+      stockBonusEnabled: false,
+      setStockBonusEnabled: (enabled) => set({ stockBonusEnabled: Boolean(enabled) }),
       addItem: (product, qty = 1) => {
-        if (!product || product.price < 500) return;
+        if (!product || (product.retailPrice ?? product.price) < 500 || product.price <= 0) return;
         set((state) => {
           const existingItem = state.items.find((item) => item.id === product.id);
           const stockVal = product.stock ?? existingItem?.stock;
-          const maxStock = getVisualMaxStock(stockVal);
+          const maxStock = getVisualMaxStock(stockVal, state.stockBonusEnabled);
           if (maxStock <= 0) return state;
           if (existingItem) {
             const newQty = Math.min(maxStock, existingItem.quantity + Math.max(1, qty));
@@ -54,7 +59,7 @@ export const useCartStore = create<CartState>()(
         set((state) => ({
           items: state.items.map((item) => {
             if (item.id !== productId) return item;
-            const maxStock = getVisualMaxStock(item.stock);
+            const maxStock = getVisualMaxStock(item.stock, state.stockBonusEnabled);
             return { ...item, quantity: Math.min(maxStock, Math.max(1, quantity)) };
           }),
         }));
@@ -67,20 +72,28 @@ export const useCartStore = create<CartState>()(
         } catch (e) {}
         set({ items: [] });
       },
-      setItems: (items) => set({ items: items.filter((item) => item && item.price >= 500) }),
+      setItems: (items) =>
+        set({ items: items.filter((item) => item && (item.retailPrice ?? item.price) >= 500 && item.price > 0) }),
       getTotalItems: () => {
-        return get().items.filter((i) => i.price >= 500).reduce((total, item) => total + item.quantity, 0);
+        return get()
+          .items.filter((i) => (i.retailPrice ?? i.price) >= 500 && i.price > 0)
+          .reduce((total, item) => total + item.quantity, 0);
       },
       getTotalPrice: () => {
-        return get().items.filter((i) => i.price >= 500).reduce((total, item) => total + item.price * item.quantity, 0);
+        return get()
+          .items.filter((i) => (i.retailPrice ?? i.price) >= 500 && i.price > 0)
+          .reduce((total, item) => total + item.price * item.quantity, 0);
       },
     }),
     {
       name: 'koma-cart-storage',
+      partialize: (state) => ({ items: state.items }),
       merge: (persistedState: any, currentState) => ({
         ...currentState,
         ...persistedState,
-        items: (persistedState?.items || []).filter((item: CartItem) => item && item.price >= 500),
+        items: (persistedState?.items || []).filter(
+          (item: CartItem) => item && (item.retailPrice ?? item.price) >= 500 && item.price > 0
+        ),
       }),
     }
   )

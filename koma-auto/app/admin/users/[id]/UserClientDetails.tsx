@@ -137,6 +137,7 @@ export default function UserClientDetails({ userId }: UserClientDetailsProps) {
   const roleLabels: Record<string, string> = {
     director: 'Директор (SuperAdmin)',
     manager: 'Менеджер склада',
+    cashier: 'Кассир',
     courier: 'Курьер доставки',
     wholesale: 'Оптовый покупатель',
     customer: 'Розничный покупатель',
@@ -277,7 +278,7 @@ export default function UserClientDetails({ userId }: UserClientDetailsProps) {
             </div>
 
             {/* If Director, allow changing role */}
-            {isDirector && (
+            {(isDirector || (isManager && !['manager', 'director', 'cashier'].includes(targetUser.role))) && (
               <div className={styles.roleSelectorBlock}>
                 <span className={styles.roleSelectLabel}>Изменить статус:</span>
                 <select
@@ -289,8 +290,13 @@ export default function UserClientDetails({ userId }: UserClientDetailsProps) {
                   <option value="customer">Розничный покупатель</option>
                   <option value="wholesale">Оптовый покупатель</option>
                   <option value="courier">Курьер доставки</option>
-                  <option value="manager">Менеджер склада</option>
-                  <option value="director">Директор (SuperAdmin)</option>
+                  {isDirector && (
+                    <>
+                      <option value="cashier">Кассир</option>
+                      <option value="manager">Менеджер склада</option>
+                      <option value="director">Директор (SuperAdmin)</option>
+                    </>
+                  )}
                 </select>
               </div>
             )}

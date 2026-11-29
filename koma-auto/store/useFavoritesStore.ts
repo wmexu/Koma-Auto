@@ -14,7 +14,7 @@ export const useFavoritesStore = create<FavoritesState>()(
     (set, get) => ({
       items: [],
       toggleFavorite: (product) => {
-        if (!product || product.price < 500) return;
+        if (!product || (product.retailPrice ?? product.price) < 500 || product.price <= 0) return;
         set((state) => {
           const isExist = state.items.some((item) => item.id === product.id);
           if (isExist) {
@@ -26,14 +26,17 @@ export const useFavoritesStore = create<FavoritesState>()(
       isFavorite: (productId) => {
         return get().items.some((item) => item.id === productId);
       },
-      setItems: (items) => set({ items: items.filter((item) => item && item.price >= 500) }),
+      setItems: (items) =>
+        set({ items: items.filter((item) => item && (item.retailPrice ?? item.price) >= 500 && item.price > 0) }),
     }),
     {
       name: 'koma-favorites-storage',
       merge: (persistedState: any, currentState) => ({
         ...currentState,
         ...persistedState,
-        items: (persistedState?.items || []).filter((item: Product) => item && item.price >= 500),
+        items: (persistedState?.items || []).filter(
+          (item: Product) => item && (item.retailPrice ?? item.price) >= 500 && item.price > 0
+        ),
       }),
     }
   )

@@ -161,7 +161,7 @@ export default function HomeConsultationForm() {
     try {
       let clientInfo = 'Клиент: Гость';
       if (user) {
-        const typeStr = userProfile?.clientType === 'wholesale' ? 'Оптовый клиент' : 'Розничный клиент';
+        const typeStr = userProfile?.role === 'wholesale' ? 'Оптовый клиент' : 'Розничный клиент';
         const dobStr = userProfile?.dob || 'Не указана';
         const createdAtStr = userProfile?.createdAt ? new Date(userProfile.createdAt).toLocaleDateString('ru-RU') : 'Не указана';
         

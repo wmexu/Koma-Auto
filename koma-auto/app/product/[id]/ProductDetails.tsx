@@ -5,9 +5,10 @@ import Image from 'next/image';
 import Link from 'next/link';
 import { ShoppingCart, Heart, Box, Truck, CornerUpLeft, Loader2, ChevronLeft, ChevronRight, Rows3, Grid2x2, ArrowRight } from 'lucide-react';
 import { Product, ProductVariant } from '../../../data/products';
-import { useCartStore } from '../../../store/useCartStore';
+import { useCartStore, getVisualMaxStock } from '../../../store/useCartStore';
 import { useFavoritesStore } from '../../../store/useFavoritesStore';
 import { useToastStore } from '../../../store/useToastStore';
+import { useAuthStore } from '../../../store/useAuthStore';
 import ProductCard from '../../../components/ProductCard/ProductCard';
 import styles from './ProductDetails.module.css';
 
@@ -126,10 +127,14 @@ function formatDromCompatibility(compatibility?: any): {
 export default function ProductDetails({
   id,
   initialProduct,
+  initialStockBonusEnabled = false,
 }: {
   id: string;
   initialProduct?: Product | null;
+  initialStockBonusEnabled?: boolean;
 }) {
+  const { user, userProfile } = useAuthStore();
+  const [stockBonusEnabled, setStockBonusEnabled] = useState(Boolean(initialStockBonusEnabled));
   const [product, setProduct] = useState<Product | null>(initialProduct || null);
   const [selectedVariantId, setSelectedVariantId] = useState<string | null>(
     initialProduct?.variants?.some((v) => v.id === id)
@@ -247,10 +252,24 @@ export default function ProductDetails({
   );
 
   const getDisplayStock = (stk: number): number => {
-    if (stk <= 0) return 0;
-    return stk + 5; // +5 штук визуально для всех брендов и товаров в наличии
+    return getVisualMaxStock(stk, stockBonusEnabled);
   };
   const visualStock = getDisplayStock(availableStock);
+
+  useEffect(() => {
+    setStockBonusEnabled(Boolean(initialStockBonusEnabled));
+    useCartStore.getState().setStockBonusEnabled(Boolean(initialStockBonusEnabled));
+    fetch('/api/admin/settings')
+      .then((r) => r.json())
+      .then((d) => {
+        if (d?.success && d?.settings) {
+          const enabled = Boolean(d.settings.stockBonusEnabled);
+          setStockBonusEnabled(enabled);
+          useCartStore.getState().setStockBonusEnabled(enabled);
+        }
+      })
+      .catch(() => {});
+  }, [initialStockBonusEnabled]);
 
   // Hook 1: Saved grid preference from local storage
   useEffect(() => {
@@ -269,7 +288,9 @@ export default function ProductDetails({
         if (!initialProduct) {
           setIsLoading(true);
         }
-        const res = await fetch(`/api/products/${id}`);
+        const idToken = await user?.getIdToken?.().catch(() => null);
+        const authHeaders = idToken ? { Authorization: `Bearer ${idToken}` } : undefined;
+        const res = await fetch(`/api/products/${id}`, { headers: authHeaders });
         if (!res.ok) {
           if (!product && !isCancelled) setProduct(null);
           return;
@@ -297,11 +318,11 @@ export default function ProductDetails({
         // 1. Try by category if category is valid and not 'other'
         if (data && data.category && data.category !== 'other' && data.category !== 'Автозапчасти') {
           try {
-            const simRes = await fetch(`/api/products?category=${encodeURIComponent(data.category)}&limit=10`);
+            const simRes = await fetch(`/api/products?category=${encodeURIComponent(data.category)}&limit=10`, { headers: authHeaders });
             const simData = await simRes.json();
             if (simData && simData.products) {
               foundSimilar = simData.products.filter(
-                (p: Product) => p.id !== data.id && p.oem !== data.oem && p.price >= 500
+                (p: Product) => p.id !== data.id && p.oem !== data.oem && (p.retailPrice ?? p.price) >= 500 && p.price > 0
               );
             }
           } catch (e) {
@@ -317,14 +338,14 @@ export default function ProductDetails({
 
           if (searchKeyword && searchKeyword.length >= 3) {
             try {
-              const kwRes = await fetch(`/api/products?search=${encodeURIComponent(searchKeyword)}&limit=10`);
+              const kwRes = await fetch(`/api/products?search=${encodeURIComponent(searchKeyword)}&limit=10`, { headers: authHeaders });
               const kwData = await kwRes.json();
               if (kwData && kwData.products) {
                 const kwProducts = kwData.products.filter(
                   (p: Product) =>
                     p.id !== data.id &&
                     p.oem !== data.oem &&
-                    p.price >= 500 &&
+                    (p.retailPrice ?? p.price) >= 500 && p.price > 0 &&
                     !foundSimilar.some((s) => s.id === p.id)
                 );
                 foundSimilar = [...foundSimilar, ...kwProducts];
@@ -338,14 +359,14 @@ export default function ProductDetails({
         // 3. If still fewer than 4, search by brand
         if (foundSimilar.length < 4 && data.brand) {
           try {
-            const brandRes = await fetch(`/api/products?search=${encodeURIComponent(data.brand)}&limit=15`);
+            const brandRes = await fetch(`/api/products?search=${encodeURIComponent(data.brand)}&limit=15`, { headers: authHeaders });
             const brandData = await brandRes.json();
             if (brandData && brandData.products) {
               const brandProducts = brandData.products.filter(
                 (p: Product) =>
                   p.id !== data.id &&
                   p.oem !== data.oem &&
-                  p.price >= 500 &&
+                  (p.retailPrice ?? p.price) >= 500 && p.price > 0 &&
                   !foundSimilar.some((s) => s.id === p.id) &&
                   (isCurrentShock || !p.name.toLowerCase().includes('амортизатор'))
               );
@@ -378,7 +399,7 @@ export default function ProductDetails({
     return () => {
       isCancelled = true;
     };
-  }, [id, initialProduct]);
+  }, [id, initialProduct, user?.uid, userProfile?.role, userProfile?.wholesalePricesEnabled]);
 
   const handleGridChange = (cols: 1 | 2) => {
     setMobileGridColumns(cols);
@@ -467,6 +488,8 @@ ${productUrl}
       brand: target.brand || product.brand,
       price: target.price,
       oldPrice: target.oldPrice,
+      retailPrice: target.retailPrice ?? product.retailPrice,
+      isSale: target.isSale ?? product.isSale,
       stock: availableStock,
       inStock: target.inStock ?? product.inStock,
       article: ('oem' in target && target.oem) ? target.oem : (product.oem || product.article),
@@ -484,6 +507,9 @@ ${productUrl}
       name: target.name || product.name,
       brand: target.brand || product.brand,
       price: target.price,
+      oldPrice: target.oldPrice,
+      retailPrice: target.retailPrice ?? product.retailPrice,
+      isSale: target.isSale ?? product.isSale,
       article: ('oem' in target && target.oem) ? target.oem : (product.oem || product.article),
       oem: ('oem' in target && target.oem) ? target.oem : (product.oem || product.article),
     };

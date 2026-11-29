@@ -1,6 +1,7 @@
 'use client';
 
 import { useState, useEffect } from 'react';
+import { evaluateDeliveryRules } from '@/lib/pricing-rules';
 import { useRouter, useSearchParams } from 'next/navigation';
 import Script from 'next/script';
 import Link from 'next/link';
@@ -104,7 +105,7 @@ const formatKazakhPhone = (val: string) => {
 export default function CheckoutClient() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const { items, getTotalPrice, clearCart } = useCartStore();
+  const { items, getTotalPrice, clearCart, setItems } = useCartStore();
   const { addToast } = useToastStore();
   const { user, userProfile } = useAuthStore();
   const [isSuccess, setIsSuccess] = useState(false);
@@ -114,6 +115,9 @@ export default function CheckoutClient() {
   const [isCityModalOpen, setIsCityModalOpen] = useState(false);
   const [selectedCountry, setSelectedCountry] = useState<'KZ' | 'KG' | null>(null);
   const [killSwitchActive, setKillSwitchActive] = useState(false);
+  const [wholesalePricesEnabled, setWholesalePricesEnabled] = useState(
+    Boolean(userProfile?.wholesalePricesEnabled)
+  );
 
   const [promoCodeInput, setPromoCodeInput] = useState('');
   const [isApplyingPromo, setIsApplyingPromo] = useState(false);
@@ -132,6 +136,37 @@ export default function CheckoutClient() {
     disclaimer?: string;
   } | null>(null);
 
+  useEffect(() => {
+    let cancelled = false;
+    const ids = useCartStore.getState().items.map((i) => i?.id).filter(Boolean);
+    if (ids.length === 0) return;
+
+    (async () => {
+      try {
+        const idToken = await user?.getIdToken?.().catch(() => null);
+        const res = await fetch('/api/products/batch', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+          },
+          body: JSON.stringify({ ids }),
+        });
+        if (!res.ok || cancelled) return;
+        const fresh = await res.json();
+        if (cancelled || !Array.isArray(fresh) || fresh.length === 0) return;
+        const freshMap = new Map(fresh.map((p: any) => [p.id, p]));
+        const curCart = useCartStore.getState().items;
+        setItems(curCart.map((c) => {
+          const f = freshMap.get(c.id);
+          return f ? { ...f, quantity: c.quantity } : c;
+        }));
+      } catch {}
+    })();
+
+    return () => { cancelled = true; };
+  }, [user?.uid, userProfile?.role, wholesalePricesEnabled, setItems]);
+
   const totalPrice = getTotalPrice();
 
   useEffect(() => {
@@ -140,6 +175,7 @@ export default function CheckoutClient() {
       .then((data) => {
         if (data.success && data.settings) {
           setKillSwitchActive(Boolean(data.settings.killSwitchActive));
+          setWholesalePricesEnabled(Boolean(data.settings.wholesalePricesEnabled));
         }
       })
       .catch(() => {});
@@ -159,29 +195,34 @@ export default function CheckoutClient() {
       const currentUserEmail = auth?.currentUser?.email || user?.email || userProfile?.email || '';
       const currentUserId = auth?.currentUser?.uid || user?.uid || null;
 
-      fetch('/api/promocode/validate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ 
-          code: codeToVerify,
-          cartTotal: totalPrice,
-          userEmail: currentUserEmail,
-          userId: currentUserId,
-          clientType: userProfile?.clientType || 'retail',
-        }),
-      })
-        .then((res) => res.json())
-        .then((data) => {
+      (async () => {
+        try {
+          const idToken = await (auth?.currentUser || user)?.getIdToken?.().catch(() => null);
+          const res = await fetch('/api/promocode/validate', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+            },
+            body: JSON.stringify({ 
+              code: codeToVerify,
+              cartTotal: totalPrice,
+              userEmail: currentUserEmail,
+              userId: currentUserId,
+              clientType: (userProfile?.role === 'wholesale' && wholesalePricesEnabled) ? 'wholesale' : 'retail',
+            }),
+          });
+          const data = await res.json();
           if (data.valid) {
             setAppliedPromo(data);
           } else {
             sessionStorage.removeItem('koma_promocode');
             sessionStorage.removeItem('koma_test_promocode');
           }
-        })
-        .catch(() => {});
+        } catch {}
+      })();
     }
-  }, [user?.email, user?.uid, userProfile?.clientType, totalPrice]);
+  }, [user?.email, user?.uid, userProfile?.role, wholesalePricesEnabled, totalPrice]);
 
   // Reactive verification: when cart price changes, check if promo requirements are still met
   useEffect(() => {
@@ -219,15 +260,19 @@ export default function CheckoutClient() {
       const currentUserEmail = auth?.currentUser?.email || user?.email || userProfile?.email || formData.email || '';
       const currentUserId = auth?.currentUser?.uid || user?.uid || null;
 
+      const idToken = await (auth?.currentUser || user)?.getIdToken?.().catch(() => null);
       const res = await fetch('/api/promocode/validate', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+        },
         body: JSON.stringify({ 
           code,
           cartTotal: totalPrice,
           userEmail: currentUserEmail,
           userId: currentUserId,
-          clientType: userProfile?.clientType || 'retail',
+          clientType: (userProfile?.role === 'wholesale' && wholesalePricesEnabled) ? 'wholesale' : 'retail',
         }),
       });
       const data = await res.json();
@@ -371,31 +416,24 @@ export default function CheckoutClient() {
     }));
   }, [user, userProfile]);
   
-  // Calculate delivery logic
-  let deliveryCost = 0;
-  let courierAvailable = true;
-  let courierMessage = '';
+  const isWholesale = userProfile?.role === 'wholesale' && wholesalePricesEnabled;
+  const validCartItems = items.filter((i) => i && (i.retailPrice ?? i.price) >= 500 && i.price > 0);
+  const totalItemsQty = validCartItems.reduce((sum, item) => sum + item.quantity, 0);
+
+  const deliveryEval = evaluateDeliveryRules({
+    totalQty: totalItemsQty,
+    itemsTotal: totalPrice,
+    city: formData.city,
+    deliveryMethod: 'courier',
+    isWholesale,
+  });
 
   const normalizedCity = formData.city.trim().toLowerCase();
-  const isNonAlmatyCity = normalizedCity !== '' && (!normalizedCity.includes('алматы') || normalizedCity.includes('область'));
-
-  if (normalizedCity === '') {
-    deliveryCost = 0;
-    courierAvailable = true;
-  } else if (normalizedCity.includes('алматы') && !normalizedCity.includes('область')) {
-    if (totalPrice >= 75000) {
-      deliveryCost = 0;
-    } else {
-      deliveryCost = 2000;
-    }
-  } else {
-    if (totalPrice < 150000) {
-      courierAvailable = false;
-      courierMessage = 'Для доставки в этот регион закажите от 150.000 тенге. Доставка от этой суммы осуществляется бесплатно';
-    } else {
-      deliveryCost = 0;
-    }
-  }
+  const isNonAlmatyCity = normalizedCity !== '' && (!normalizedCity.includes('алмат') || normalizedCity.includes('область'));
+  const wholesaleCourierBlocked = deliveryEval.wholesaleCourierBlocked;
+  const courierAvailable = deliveryEval.courierAvailable;
+  const deliveryCost = deliveryEval.deliveryCost;
+  const courierMessage = deliveryEval.reason || '';
 
   // Force pickup if courier not available
   useEffect(() => {
@@ -516,8 +554,9 @@ export default function CheckoutClient() {
           expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
           status: 'pending',
           amount: finalPrice,
-          itemsPrice: totalPrice,
+          itemsPrice: itemsDiscountedPrice,
           deliveryCost: calculatedDelivery,
+          pricingTier: isWholesale ? 'wholesale' : 'retail',
           deliveryMethod: formData.deliveryMethod as 'courier' | 'pickup',
           address: fullAddress,
           city: formData.city || 'Алматы',
@@ -584,9 +623,13 @@ export default function CheckoutClient() {
           ? `г. ${formData.city}, ул. ${formData.street}, д. ${formData.house}${formData.apartment ? `, кв. ${formData.apartment}` : ''}${formData.entrance ? `, подъезд ${formData.entrance}` : ''}${formData.postalCode ? `, инд. ${formData.postalCode}` : ''}`
           : 'Самовывоз: г. Алматы, Car City 1 ярус Подвал';
 
+        const idToken = await user?.getIdToken?.().catch(() => null);
         const res = await fetch('/api/epay/create-payment', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+          },
           body: JSON.stringify({
             amount: finalPrice,
             itemsPrice: totalPrice,
@@ -627,9 +670,10 @@ export default function CheckoutClient() {
           createdAt: new Date().toISOString(),
           expiresAt: new Date(Date.now() + 20 * 60 * 1000).toISOString(),
           status: 'pending',
-          amount: finalPrice,
-          itemsPrice: totalPrice,
-          deliveryCost: calculatedDelivery,
+          amount: data.quote?.amount ?? finalPrice,
+          itemsPrice: data.quote?.itemsPrice ?? totalPrice,
+          deliveryCost: data.quote?.deliveryCost ?? calculatedDelivery,
+          pricingTier: data.quote?.pricingTier ?? (isWholesale ? 'wholesale' : 'retail'),
           deliveryMethod: formData.deliveryMethod as 'courier' | 'pickup',
           address: fullAddress,
           city: formData.city,
@@ -706,54 +750,63 @@ export default function CheckoutClient() {
     }
 
     // For offline/cash payment upon pickup
-    const offlineOrderId = Math.floor(10000000 + Math.random() * 90000000).toString();
-    const offlineOrder: Order = {
-      id: offlineOrderId,
-      invoiceId: offlineOrderId,
-      createdAt: new Date().toISOString(),
-      expiresAt: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString(),
-      status: 'pending',
-      amount: finalPrice,
-      itemsPrice: totalPrice,
-      deliveryCost: calculatedDelivery,
-      deliveryMethod: 'pickup',
-      address: 'Самовывоз: г. Алматы, Car City 1 ярус Подвал',
-      city: formData.city || 'Алматы',
-      customer: {
-        name: fullName,
-        phone: formattedPhone,
-        email: formData.email,
-        comment: isTestMode
-          ? 'ТЕСТОВЫЙ ЗАКАЗ. ИГНОРИРУЙТЕ'
-          : formData.comment,
-      },
-      paymentMethod: formData.paymentMethod as 'cash' | 'card_receipt',
-      items: items.map((item) => ({
-        id: item.id,
-        name: item.name,
-        price: item.price,
-        quantity: item.quantity,
-        image: item.image || (item.images && item.images[0]) || '',
-        article: item.article || '',
-      })),
-      userId: user?.uid || null,
-      isTestOrder: isTestMode,
-      promoCode: appliedPromo?.code || undefined,
-    };
-
-    await persistOrder(offlineOrder);
-    setLastOrderId(offlineOrderId);
-    setIsSuccess(true);
-    clearCart();
+    setIsSubmitting(true);
     try {
-      localStorage.removeItem('koma-cart-storage');
-    } catch (e) {}
-    if (user?.uid) {
+      const offlineOrderId = Math.floor(10000000 + Math.random() * 90000000).toString();
+      const offlineOrder: Order = {
+        id: offlineOrderId,
+        invoiceId: offlineOrderId,
+        createdAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString(),
+        status: 'pending',
+        amount: finalPrice,
+        itemsPrice: itemsDiscountedPrice,
+        deliveryCost: calculatedDelivery,
+        pricingTier: isWholesale ? 'wholesale' : 'retail',
+        deliveryMethod: 'pickup',
+        address: 'Самовывоз: г. Алматы, Car City 1 ярус Подвал',
+        city: formData.city || 'Алматы',
+        customer: {
+          name: fullName,
+          phone: formattedPhone,
+          email: formData.email,
+          comment: isTestMode
+            ? 'ТЕСТОВЫЙ ЗАКАЗ. ИГНОРИРУЙТЕ'
+            : formData.comment,
+        },
+        paymentMethod: formData.paymentMethod as 'cash' | 'card_receipt',
+        items: validCartItems.map((item) => ({
+          id: item.id,
+          name: item.name,
+          price: item.price,
+          quantity: item.quantity,
+          image: item.image || (item.images && item.images[0]) || '',
+          article: item.article || '',
+        })),
+        userId: user?.uid || null,
+        isTestOrder: isTestMode,
+        promoCode: appliedPromo?.code || undefined,
+      };
+
+      await persistOrder(offlineOrder);
+      setLastOrderId(offlineOrderId);
+      setIsSuccess(true);
+      clearCart();
       try {
-        await setDoc(doc(db, 'users', user.uid), { cart: [] }, { merge: true });
-      } catch (e) {
-        console.warn('Firestore cart clear error:', e);
+        localStorage.removeItem('koma-cart-storage');
+      } catch (e) {}
+      if (user?.uid) {
+        try {
+          await setDoc(doc(db, 'users', user.uid), { cart: [] }, { merge: true });
+        } catch (e) {
+          console.warn('Firestore cart clear error:', e);
+        }
       }
+    } catch (err: any) {
+      console.error('Offline order error:', err);
+      addToast(err?.message || 'Ошибка оформления заказа. Пожалуйста, попробуйте еще раз.', 'error');
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
@@ -937,13 +990,15 @@ export default function CheckoutClient() {
                     </div>
                   </label>
 
-                  <label className={styles.radioCard}>
+                  <label className={`${styles.radioCard} ${wholesaleCourierBlocked ? styles.disabledCard : ''}`}>
                     <input
                       type="radio"
                       name="deliveryMethod"
                       value="courier_almaty"
+                      disabled={wholesaleCourierBlocked}
                       checked={false}
                       onChange={() => {
+                        if (wholesaleCourierBlocked) return;
                         setFormData(prev => ({
                           ...prev,
                           city: 'Алматы',
@@ -954,7 +1009,9 @@ export default function CheckoutClient() {
                     <div className={styles.radioContent}>
                       <span className={styles.radioTitle}>Курьером по городу Алматы</span>
                       <span className={styles.radioDesc}>
-                        2000 тенге, при сумме корзины 75000 тенге доставка по г. Алматы бесплатно
+                        {wholesaleCourierBlocked
+                          ? 'Доступно от 5 шт. и от 20 000 ₸'
+                          : '2000 тенге, при сумме корзины 75000 тенге доставка по г. Алматы бесплатно'}
                       </span>
                     </div>
                   </label>
@@ -975,13 +1032,17 @@ export default function CheckoutClient() {
                 </>
               ) : (
                 <>
-                  <label className={styles.radioCard}>
+                  <label className={`${styles.radioCard} ${wholesaleCourierBlocked ? styles.disabledCard : ''}`}>
                     <input
                       type="radio"
                       name="deliveryMethod"
                       value="courier"
+                      disabled={wholesaleCourierBlocked}
                       checked={formData.deliveryMethod === 'courier'}
-                      onChange={() => setFormData(prev => ({ ...prev, deliveryMethod: 'courier' }))}
+                      onChange={() => {
+                        if (wholesaleCourierBlocked) return;
+                        setFormData(prev => ({ ...prev, deliveryMethod: 'courier' }));
+                      }}
                     />
                     <div className={styles.radioContent}>
                       <span className={styles.radioTitle}>
@@ -990,9 +1051,11 @@ export default function CheckoutClient() {
                           : 'Курьером до дома по г. Алматы'}
                       </span>
                       <span className={styles.radioDesc}>
-                        {normalizedCity === '' 
-                          ? 'Выберите город для расчета'
-                          : '2000 тенге, при сумме корзины 75000 тенге доставка по г. Алматы бесплатно'}
+                        {wholesaleCourierBlocked
+                          ? 'Доступно от 5 шт. и от 20 000 ₸'
+                          : normalizedCity === '' 
+                            ? 'Выберите город для расчета'
+                            : '2000 тенге, при сумме корзины 75000 тенге доставка по г. Алматы бесплатно'}
                       </span>
                     </div>
                   </label>
@@ -1017,7 +1080,16 @@ export default function CheckoutClient() {
             {formData.deliveryMethod === 'pickup' && (
               <div className={styles.pickupNotice}>
                 <AlertTriangle size={18} />
-                {isNonAlmatyCity && totalPrice < 150000 ? (
+                {wholesaleCourierBlocked ? (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                    <span style={{ fontSize: '15px', fontWeight: 500, color: 'inherit' }}>
+                      Курьерская доставка для оптовых клиентов от 5 шт. и от 20 000 ₸.
+                    </span>
+                    <span style={{ fontSize: '13px', fontWeight: 400, opacity: 0.9 }}>
+                      Доступен самовывоз из Car City (г. Алматы).
+                    </span>
+                  </div>
+                ) : isNonAlmatyCity && totalPrice < 150000 ? (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
                     <span style={{ fontSize: '15px', fontWeight: 500, color: 'inherit' }}>
                       Бесплатная доставка в ваш город доступна при заказе от 150 000 ₸.

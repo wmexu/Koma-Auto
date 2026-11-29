@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { client, isDbConfigured } from '@/db';
 import { verifyStaffSession, getVerifiedCallerUid } from '@/lib/admin-auth';
+import { isWholesalePricesEnabled } from '@/lib/system-settings';
 
 export async function GET(request: Request) {
   try {
@@ -56,9 +57,14 @@ export async function GET(request: Request) {
       return NextResponse.json({ success: true, role: isDirector ? 'director' : 'customer' });
     }
 
+    const resolvedRole = isDirector ? 'director' : (rows[0].role || 'customer');
+    const wholesalePricesEnabled =
+      resolvedRole === 'wholesale' ? await isWholesalePricesEnabled() : false;
     return NextResponse.json({
       success: true,
-      role: isDirector ? 'director' : (rows[0].role || 'customer'),
+      role: resolvedRole,
+      clientType: resolvedRole === 'wholesale' ? 'wholesale' : 'retail',
+      wholesalePricesEnabled,
       fullName: rows[0].full_name || null,
       email: rows[0].email || null,
     });

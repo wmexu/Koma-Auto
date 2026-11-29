@@ -4,6 +4,7 @@ import { useState, useEffect, useRef, useCallback } from 'react';
 import { useSearchParams } from 'next/navigation';
 import ProductCard from '../../components/ProductCard/ProductCard';
 import { Product } from '../../data/products';
+import { useAuthStore } from '../../store/useAuthStore';
 import { Filter, X, Loader2, Search as SearchIcon, Grid2x2, Rows3 } from 'lucide-react';
 import styles from './Catalog.module.css';
 
@@ -13,6 +14,7 @@ interface Category {
 }
 
 export default function CatalogClient() {
+  const { user, userProfile } = useAuthStore();
   const searchParams = useSearchParams();
   const initialCategory = searchParams?.get('category') || '';
   const initialSearch = searchParams?.get('search') || '';
@@ -109,12 +111,15 @@ export default function CatalogClient() {
       if (selectedCategory) params.append('category', selectedCategory);
 
       const url = `/api/products?${params.toString()}`;
-      const res = await fetch(url);
+      const idToken = await user?.getIdToken?.().catch(() => null);
+      const res = await fetch(url, {
+        headers: idToken ? { Authorization: `Bearer ${idToken}` } : undefined,
+      });
       const data = await res.json();
       
       if (data.products) {
         const cleanList = data.products.filter(
-          (p: Product) => p.price >= 500 && (p.minPrice === undefined || p.minPrice >= 500)
+          (p: Product) => (p.retailPrice ?? p.price) >= 500 && p.price > 0
         );
         setProducts(prev => {
           if (currentOffset === 0) return cleanList;
@@ -140,7 +145,7 @@ export default function CatalogClient() {
       setIsLoading(false);
       setIsFetchingMore(false);
     }
-  }, [debouncedSearch, selectedCategory, showOutOfStock]);
+  }, [debouncedSearch, selectedCategory, showOutOfStock, user?.uid, userProfile?.role, userProfile?.wholesalePricesEnabled]);
 
   // Initial fetch and on filter changes
   useEffect(() => {

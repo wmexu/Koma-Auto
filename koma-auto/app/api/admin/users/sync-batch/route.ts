@@ -39,14 +39,11 @@ export async function POST(request: Request) {
       const cleanEmail = String(u.email).trim().toLowerCase();
       const cleanName = u.fullName ? String(u.fullName).trim() : null;
       const cleanPhone = u.phone ? String(u.phone).trim() : null;
-      let targetRole = u.role || (u.clientType === 'wholesale' ? 'wholesale' : 'customer');
+      // Strict Zero-Trust Role Guard: Protect director and staff/wholesale roles from untrusted Firestore data
       const userId = String(u.id);
-
-      // Strict Zero-Trust Role Guard: Protect director and staff roles from untrusted client modifications
+      let targetRole = 'customer';
       if (cleanEmail === 'acooldumb123@gmail.com' || userId === 'ohwKkhkKHmdaI5CkbcGJcunNuID2') {
         targetRole = 'director';
-      } else if (['director', 'manager', 'courier'].includes(targetRole)) {
-        targetRole = 'customer';
       }
 
       try {
@@ -60,7 +57,7 @@ export async function POST(request: Request) {
 
         if (byId && byId.length > 0) {
           const currentRole = byId[0].role;
-          const isElevated = ['courier', 'manager', 'director'].includes(currentRole);
+          const isElevated = ['wholesale', 'courier', 'cashier', 'manager', 'director'].includes(currentRole);
           const finalRole = isElevated ? currentRole : targetRole;
           const existingName = byId[0].full_name;
           const isOldTest = existingName && (existingName.toLowerCase().includes('тестов') || existingName.toLowerCase() === 'покупатель');
@@ -91,7 +88,7 @@ export async function POST(request: Request) {
         if (byEmail && byEmail.length > 0) {
           const oldId = byEmail[0].id;
           const currentRole = byEmail[0].role;
-          const isElevated = ['courier', 'manager', 'director'].includes(currentRole);
+          const isElevated = ['wholesale', 'courier', 'cashier', 'manager', 'director'].includes(currentRole);
           const finalRole = isElevated ? currentRole : targetRole;
 
           // Re-link foreign keys to new Firebase UID

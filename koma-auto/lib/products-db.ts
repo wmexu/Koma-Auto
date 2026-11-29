@@ -1,6 +1,7 @@
 import { client, isDbConfigured } from '@/db';
 import { Product, ProductVariant } from '@/data/products';
 import { normalizeBrand, sortProductVariants } from '@/lib/brand-utils';
+import { resolveProductDisplayPrice } from '@/lib/pricing';
 
 export interface GetProductsDbParams {
   limit?: number;
@@ -9,6 +10,7 @@ export interface GetProductsDbParams {
   category?: string;
   brand?: string;
   inStockOnly?: boolean;
+  isWholesale?: boolean;
 }
 
 export interface GetProductsDbResult {
@@ -22,7 +24,11 @@ export interface GetProductsDbResult {
 /**
  * Maps a single PostgreSQL row from `my_sklad_products` into the canonical `Product` structure
  */
-export function mapDbRowToProduct(r: any, variants: ProductVariant[] = []): Product {
+export function mapDbRowToProduct(
+  r: any,
+  variants: ProductVariant[] = [],
+  isWholesale = false
+): Product {
   let images: string[] = [];
   if (Array.isArray(r.images)) {
     images = r.images.filter((img: any) => typeof img === 'string' && img.trim().length > 0);
@@ -80,12 +86,16 @@ export function mapDbRowToProduct(r: any, variants: ProductVariant[] = []): Prod
   delete specs['Бренд'];
   delete specs['бренд'];
 
-  const price = Number(r.price) || 0;
-  let oldPrice = r.old_price ? Number(r.old_price) : undefined;
-  // Safety: strikethrough oldPrice must strictly be higher than the real selling price
-  if (oldPrice && oldPrice <= price) {
-    oldPrice = undefined;
-  }
+  const pricing = resolveProductDisplayPrice({
+    retailPrice: Number(r.price) || 0,
+    wholesalePrice: r.wholesale_price != null ? Number(r.wholesale_price) : null,
+    oldPrice: r.old_price ? Number(r.old_price) : null,
+    isWholesale,
+  });
+  const price = pricing.price;
+  const oldPrice = pricing.oldPrice;
+  const retailPrice = pricing.retailPrice;
+  const isSale = pricing.isSale;
   const stock = Number(r.stock_quantity) || 0;
 
   const rawOemClean = (r.clean_oem_number || '').replace(/[\s\-\.]/g, '').toUpperCase();
@@ -136,6 +146,8 @@ export function mapDbRowToProduct(r: any, variants: ProductVariant[] = []): Prod
     tier: determinedTier,
     price,
     oldPrice,
+    retailPrice,
+    isSale,
     stock,
     inStock: Boolean(r.in_stock),
     image: resolvedImage,
@@ -155,6 +167,8 @@ export function mapDbRowToProduct(r: any, variants: ProductVariant[] = []): Prod
     name: r.title,
     price,
     oldPrice,
+    retailPrice,
+    isSale,
     stock,
     inStock: Boolean(r.in_stock),
     category: r.category || 'Автозапчасти',
@@ -261,7 +275,8 @@ export async function getProductsFromDb(params: GetProductsDbParams): Promise<Ge
       LIMIT ${limit} OFFSET ${offset};
     `;
 
-    const products: Product[] = rows.map((r: any) => mapDbRowToProduct(r));
+    const isWholesale = Boolean(params.isWholesale);
+    const products: Product[] = rows.map((r: any) => mapDbRowToProduct(r, [], isWholesale));
 
     return {
       products,
@@ -279,13 +294,16 @@ export async function getProductsFromDb(params: GetProductsDbParams): Promise<Ge
 /**
  * Fetch all brand variants sharing the same clean OEM number
  */
-export async function getVariantsByOemFromDb(cleanOem: string): Promise<ProductVariant[]> {
+export async function getVariantsByOemFromDb(
+  cleanOem: string,
+  isWholesale = false
+): Promise<ProductVariant[]> {
   const sql = client;
   if (!isDbConfigured() || !sql || !cleanOem) return [];
   const normalizedOem = cleanOem.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
   try {
     const rows = await sql`
-      SELECT id, title, brand, clean_oem_number, original_oem, price, old_price, stock_quantity, in_stock, image, images, description
+      SELECT id, title, brand, clean_oem_number, original_oem, price, wholesale_price, old_price, stock_quantity, in_stock, image, images, description
       FROM my_sklad_products
       WHERE clean_oem_number = ${normalizedOem} AND price >= 500
       ORDER BY in_stock DESC, price ASC;
@@ -306,11 +324,12 @@ export async function getVariantsByOemFromDb(cleanOem: string): Promise<ProductV
           if (r.images.trim().length > 0) images = [r.images.trim()];
         }
       }
-      const variantPrice = Number(r.price) || 0;
-      let variantOldPrice = r.old_price ? Number(r.old_price) : undefined;
-      if (variantOldPrice && variantOldPrice <= variantPrice) {
-        variantOldPrice = undefined;
-      }
+      const variantPricing = resolveProductDisplayPrice({
+        retailPrice: Number(r.price) || 0,
+        wholesalePrice: r.wholesale_price != null ? Number(r.wholesale_price) : null,
+        oldPrice: r.old_price ? Number(r.old_price) : null,
+        isWholesale,
+      });
       const rawOemClean = (r.clean_oem_number || '').replace(/[\s\-\.]/g, '').toUpperCase();
       const rawCode = (r.original_oem || '').replace(/[\s\-\.]/g, '').toUpperCase();
       const isStarter361002G200 = rawOemClean === '361002G200' || rawCode.includes('361002G200');
@@ -335,8 +354,10 @@ export async function getVariantsByOemFromDb(cleanOem: string): Promise<ProductV
         oem: r.clean_oem_number,
         brand: finalBrand,
         tier: finalTier,
-        price: variantPrice,
-        oldPrice: variantOldPrice,
+        price: variantPricing.price,
+        oldPrice: variantPricing.oldPrice,
+        retailPrice: variantPricing.retailPrice,
+        isSale: variantPricing.isSale,
         stock: Number(r.stock_quantity) || 0,
         inStock: Boolean(r.in_stock),
         image: r.image || (images.length > 0 ? images[0] : ''),
@@ -389,7 +410,7 @@ export async function getVariantsByOemFromDb(cleanOem: string): Promise<ProductV
 /**
  * Fast single product query by ID with all OEM brand variants (<15ms)
  */
-export async function getProductByIdFromDb(id: string): Promise<Product | null> {
+export async function getProductByIdFromDb(id: string, isWholesale = false): Promise<Product | null> {
   const sql = client;
   if (!isDbConfigured() || !sql || !id) return null;
   try {
@@ -402,10 +423,10 @@ export async function getProductByIdFromDb(id: string): Promise<Product | null> 
     // Fetch sibling variants sharing the same clean OEM
     let variants: ProductVariant[] = [];
     if (r.clean_oem_number && r.clean_oem_number.length >= 4) {
-      variants = await getVariantsByOemFromDb(r.clean_oem_number);
+      variants = await getVariantsByOemFromDb(r.clean_oem_number, isWholesale);
     }
 
-    return mapDbRowToProduct(r, variants);
+    return mapDbRowToProduct(r, variants, isWholesale);
   } catch (err) {
     console.error('[DB] Error querying product by id:', err);
     return null;
@@ -415,7 +436,7 @@ export async function getProductByIdFromDb(id: string): Promise<Product | null> 
 /**
  * Fast batch lookup of full products (e.g. for Cart)
  */
-export async function getBatchProductsFromDb(ids: string[]): Promise<Product[]> {
+export async function getBatchProductsFromDb(ids: string[], isWholesale = false): Promise<Product[]> {
   const sql = client;
   if (!isDbConfigured() || !sql || ids.length === 0) return [];
   try {
@@ -423,7 +444,7 @@ export async function getBatchProductsFromDb(ids: string[]): Promise<Product[]> 
       SELECT * FROM my_sklad_products 
       WHERE id IN ${sql(ids)} AND price >= 500;
     `;
-    const mapped = rows.map((r: any) => mapDbRowToProduct(r));
+    const mapped = rows.map((r: any) => mapDbRowToProduct(r, [], isWholesale));
     const productMap = new Map<string, Product>();
     mapped.forEach((p) => productMap.set(p.id, p));
     return ids.map((id) => productMap.get(id)).filter((p): p is Product => Boolean(p));
@@ -437,7 +458,7 @@ export async function getBatchProductsFromDb(ids: string[]): Promise<Product[]> 
  * Fast featured products lookup directly from Neon (<15ms)
  * Preserves exact requested ID order, loads sibling OEM variants, calculates min/max price
  */
-export async function getFeaturedProductsFromDb(ids: string[]): Promise<Product[]> {
+export async function getFeaturedProductsFromDb(ids: string[], isWholesale = false): Promise<Product[]> {
   const sql = client;
   if (!isDbConfigured() || !sql || ids.length === 0) return [];
   try {
@@ -447,13 +468,13 @@ export async function getFeaturedProductsFromDb(ids: string[]): Promise<Product[
     `;
     if (!rows || rows.length === 0) return [];
 
-    const mappedProducts = rows.map((r: any) => mapDbRowToProduct(r));
+    const mappedProducts = rows.map((r: any) => mapDbRowToProduct(r, [], isWholesale));
     const productMap = new Map<string, Product>();
     mappedProducts.forEach((p) => productMap.set(p.id, p));
 
     return ids
       .map((id) => productMap.get(id))
-      .filter((p): p is Product => typeof p !== 'undefined' && p !== null && p.price >= 500);
+      .filter((p): p is Product => typeof p !== 'undefined' && p !== null && (p.retailPrice ?? p.price) >= 500);
   } catch (err) {
     console.error('[DB] Error querying featured products:', err);
     return [];
@@ -488,18 +509,22 @@ export async function getCategoriesFromDb(): Promise<Array<{ id: string; name: s
 /**
  * Fast batch lookup by IDs for price and inventory re-verification (e.g. at checkout)
  */
-export async function getProductsByIdsFromDb(ids: string[]): Promise<Array<{ id: string; price: number; title: string; stock_quantity: number; in_stock: boolean }>> {
+export async function getProductsByIdsFromDb(
+  ids: string[]
+): Promise<Array<{ id: string; price: number; wholesale_price: number | null; old_price: number | null; title: string; stock_quantity: number; in_stock: boolean }>> {
   const sql = client;
   if (!isDbConfigured() || !sql || ids.length === 0) return [];
   try {
     const rows = await sql`
-      SELECT id, price, title, stock_quantity, in_stock
+      SELECT id, price, wholesale_price, old_price, title, stock_quantity, in_stock
       FROM my_sklad_products 
       WHERE id IN ${sql(ids)}
     `;
     return rows.map((r: any) => ({
       id: r.id,
       price: Number(r.price) || 0,
+      wholesale_price: r.wholesale_price != null ? Number(r.wholesale_price) : null,
+      old_price: r.old_price != null ? Number(r.old_price) : null,
       title: r.title,
       stock_quantity: Number(r.stock_quantity) || 0,
       in_stock: Boolean(r.in_stock),

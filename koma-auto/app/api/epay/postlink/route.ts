@@ -150,6 +150,7 @@ export async function POST(request: Request) {
               amount: Number(row.amount) || amount || 0,
               itemsPrice: Number(row.items_price) || Number(row.amount) || 0,
               deliveryCost: Number(row.delivery_cost) || 0,
+              pricingTier: row.pricing_tier === 'wholesale' ? 'wholesale' : 'retail',
               deliveryMethod: (row.delivery_method as any) || 'pickup',
               address: row.delivery_address || (row.delivery_method === 'courier' ? 'Адрес доставки' : 'Самовывоз: Car City'),
               city: row.city || 'Алматы',
@@ -232,6 +233,7 @@ export async function POST(request: Request) {
           const ordDeliveryMethod = updatedOrder?.deliveryMethod || 'pickup';
           const ordAddress = updatedOrder?.address || 'Оплата онлайн (ePay)';
           const ordCity = updatedOrder?.city || 'Алматы';
+          const ordPricingTier = updatedOrder?.pricingTier === 'wholesale' ? 'wholesale' : 'retail';
           const ordItems = JSON.stringify(updatedOrder?.items || []);
 
           const linkedUserId = await resolveAndEnsureUserId(
@@ -246,7 +248,7 @@ export async function POST(request: Request) {
               id, invoice_id, user_id, amount, items_price, delivery_cost,
               delivery_method, payment_method, payment_status, fulfillment_status,
               customer_name, customer_phone, customer_email, delivery_address, city,
-              items, warehouse_id, created_at, updated_at
+              items, warehouse_id, pricing_tier, created_at, updated_at
             ) VALUES (
               ${ordId},
               ${ordId},
@@ -265,6 +267,7 @@ export async function POST(request: Request) {
               ${ordCity},
               ${ordItems}::jsonb,
               'car_city_podval',
+              ${ordPricingTier},
               NOW(),
               NOW()
             )

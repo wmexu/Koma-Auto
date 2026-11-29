@@ -75,7 +75,7 @@ export default function ProductCard({ product }: ProductCardProps) {
           onError={() => setImageLoaded(true)}
           unoptimized
         />
-        {product.oldPrice && <div className={styles.badgeSale}>Sale</div>}
+        {(product.isSale ?? Boolean(product.oldPrice)) && <div className={styles.badgeSale}>Sale</div>}
         <button
           className={`${styles.favoriteBtn} ${favorite ? styles.active : ''}`}
           onClick={handleToggleFavorite}

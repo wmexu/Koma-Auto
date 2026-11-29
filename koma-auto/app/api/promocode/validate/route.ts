@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { getAuthenticatedUserFromRequest } from '@/lib/auth-session';
 import { getTestPromoConfig, getTestPromoDisclaimer } from '@/lib/promocode';
 import { client, isDbConfigured } from '@/db';
 
@@ -8,9 +9,12 @@ export async function POST(request: Request) {
     const body = await request.json();
     const code = (body?.code || '').trim();
     const cartTotal = Number(body?.cartTotal) || 0;
-    const userEmail = (body?.userEmail || '').trim().toLowerCase();
-    const userId = body?.userId || null;
-    const clientType = body?.clientType || 'retail';
+    const viewer = await getAuthenticatedUserFromRequest(request);
+    // Zero-Trust: never trust clientType / userId from request body for promo eligibility.
+    const isWholesale = Boolean(viewer?.isWholesale);
+    const clientType = isWholesale ? 'wholesale' : 'retail';
+    const userEmail = (viewer?.email || (!viewer ? body?.userEmail : '') || '').trim().toLowerCase();
+    const userId = viewer?.uid || null;
 
     if (!code || code.length > 50) {
       return NextResponse.json({ valid: false, error: 'Введите корректный промокод' }, { status: 400 });
@@ -128,18 +132,18 @@ export async function POST(request: Request) {
           }
         }
 
-        // Target audience check
+        // Target audience check (retail promos cannot stack on wholesale; wholesale promos require verified wholesale)
         if (p.target_audience === 'wholesale' && clientType !== 'wholesale') {
           return NextResponse.json({
             valid: false,
-            error: 'Такой промокод не существует',
-          }, { status: 404 });
+            error: 'Промокод только для оптовых клиентов',
+          });
         }
         if (p.target_audience === 'retail' && clientType === 'wholesale') {
           return NextResponse.json({
             valid: false,
-            error: 'Такой промокод не существует',
-          }, { status: 404 });
+            error: 'Розничный промокод не суммируется с оптовой ценой',
+          });
         }
 
         const numVal = Number(p.value);

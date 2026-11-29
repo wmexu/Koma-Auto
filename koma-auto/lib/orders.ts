@@ -1,4 +1,5 @@
 import { Order, OrderStatus } from './order-types';
+import { auth } from './firebase';
 
 function getStorageKey(userId?: string | null): string {
   if (userId) return `koma_orders_${userId}`;
@@ -103,15 +104,27 @@ export async function persistOrder(order: Order): Promise<void> {
   saveLocalOrder(order);
 
   try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    try {
+      const idToken = await auth?.currentUser?.getIdToken?.();
+      if (idToken) {
+        headers['Authorization'] = `Bearer ${idToken}`;
+      }
+    } catch {}
+
     const res = await fetch('/api/orders', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify(order),
     });
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
       console.error('Server order save error:', data);
       throw new Error(data.error || 'Ошибка при сохранении заказа на сервере');
+    }
+    const data = await res.json().catch(() => null);
+    if (data?.order && typeof data.order === 'object') {
+      saveLocalOrder(data.order);
     }
   } catch (e) {
     console.error('Failed to persist order to server API:', e);

@@ -3,6 +3,7 @@ if (typeof dns.setDefaultResultOrder === 'function') {
   try { dns.setDefaultResultOrder('ipv4first'); } catch {}
 }
 import { Order } from './order-types';
+import { waitForMoySkladSlot } from './moysklad-pricing';
 import { sendOrderPushNotification, formatOrderReport } from './notifications';
 import { client, isDbConfigured } from '@/db';
 
@@ -43,6 +44,21 @@ function getHeaders() {
 }
 
 /**
+ * Throttled MoySklad HTTP client with 429 retry backoff.
+ */
+async function moyskladFetch(url: string, options: RequestInit = {}): Promise<Response> {
+  await waitForMoySkladSlot(250);
+  let res = await fetch(url, options);
+  if (res.status === 429) {
+    const retryMs = Number(res.headers.get('X-Lognex-Retry-TimeInterval')) || 2500;
+    await new Promise((r) => setTimeout(r, Math.max(1000, retryMs)));
+    await waitForMoySkladSlot(250);
+    res = await fetch(url, options);
+  }
+  return res;
+}
+
+/**
  * Finds or creates a counterparty in MoySklad by phone number
  */
 async function findOrCreateCounterparty(order: Order): Promise<{ href: string; type: string; mediaType: string }> {
@@ -51,7 +67,7 @@ async function findOrCreateCounterparty(order: Order): Promise<{ href: string; t
 
   if (searchPhone) {
     try {
-      const searchRes = await fetch(
+      const searchRes = await moyskladFetch(
         `${API_URL}/entity/counterparty?filter=phone~=${encodeURIComponent(searchPhone)}&limit=1`,
         { headers: getGetHeaders() }
       );
@@ -71,7 +87,7 @@ async function findOrCreateCounterparty(order: Order): Promise<{ href: string; t
   }
 
   // Create new counterparty
-  const createRes = await fetch(`${API_URL}/entity/counterparty`, {
+  const createRes = await moyskladFetch(`${API_URL}/entity/counterparty`, {
     method: 'POST',
     headers: getHeaders(),
     body: JSON.stringify({
@@ -273,7 +289,7 @@ export async function createMoySkladOrder(order: Order): Promise<{
       positions,
     };
 
-    const orderRes = await fetch(`${API_URL}/entity/customerorder`, {
+    const orderRes = await moyskladFetch(`${API_URL}/entity/customerorder`, {
       method: 'POST',
       headers: getHeaders(),
       body: JSON.stringify(orderPayload),
@@ -332,12 +348,12 @@ export async function notifyMoySkladOrderPaid(order: Order): Promise<{
     // 2. Find or create CustomerOrder in MoySklad
     let msOrder: any = null;
     try {
-      let searchRes = await fetch(
+      let searchRes = await moyskladFetch(
         `${API_URL}/entity/customerorder?filter=name=${encodeURIComponent(cleanId)}&limit=1`,
         { headers: getGetHeaders() }
       );
       if (!searchRes.ok || (await searchRes.clone().json().then((d: any) => !d.rows || d.rows.length === 0).catch(() => true))) {
-        searchRes = await fetch(
+        searchRes = await moyskladFetch(
           `${API_URL}/entity/customerorder?filter=name~=${encodeURIComponent(cleanId)}&limit=1`,
           { headers: getGetHeaders() }
         );
@@ -349,7 +365,7 @@ export async function notifyMoySkladOrderPaid(order: Order): Promise<{
 
           // Update state to confirmed (paid) and update description with payment receipt
           const updatedDescription = formatOrderReport(order).replace(/\r?\n/g, '\r\n');
-          const putRes = await fetch(msOrder.meta.href, {
+          const putRes = await moyskladFetch(msOrder.meta.href, {
             method: 'PUT',
             headers: getHeaders(),
             body: JSON.stringify({
@@ -384,7 +400,7 @@ export async function notifyMoySkladOrderPaid(order: Order): Promise<{
         const positions = await buildOrderPositions(order);
         const description = formatOrderReport(order).replace(/\r?\n/g, '\r\n');
 
-        const createRes = await fetch(`${API_URL}/entity/customerorder`, {
+        const createRes = await moyskladFetch(`${API_URL}/entity/customerorder`, {
           method: 'POST',
           headers: getHeaders(),
           body: JSON.stringify({
@@ -421,7 +437,7 @@ export async function notifyMoySkladOrderPaid(order: Order): Promise<{
           ],
         };
 
-        const payRes = await fetch(`${API_URL}/entity/paymentin`, {
+        const payRes = await moyskladFetch(`${API_URL}/entity/paymentin`, {
           method: 'POST',
           headers: getHeaders(),
           body: JSON.stringify(paymentPayload),
@@ -464,7 +480,7 @@ export async function notifyMoySkladOrderPaid(order: Order): Promise<{
       taskPayload.operation = { meta: msOrder.meta };
     }
 
-    const taskRes = await fetch(`${API_URL}/entity/task`, {
+    const taskRes = await moyskladFetch(`${API_URL}/entity/task`, {
       method: 'POST',
       headers: getHeaders(),
       body: JSON.stringify(taskPayload),
@@ -511,7 +527,7 @@ export async function markMoySkladOrderCancelled(orderId: string, reason: string
 
   try {
     const cleanId = orderId.replace(/^№\s*/, '').trim();
-    const searchRes = await fetch(
+    const searchRes = await moyskladFetch(
       `${API_URL}/entity/customerorder?filter=name~=${encodeURIComponent(cleanId)}&limit=1`,
       { headers: getGetHeaders() }
     );
@@ -529,7 +545,7 @@ export async function markMoySkladOrderCancelled(orderId: string, reason: string
       ? `[ОТМЕНА: ${reason}]\r\n${prevDesc}`
       : `Оплата не прошла: ${reason}`;
 
-    const updateRes = await fetch(msOrder.meta.href, {
+    const updateRes = await moyskladFetch(msOrder.meta.href, {
       method: 'PUT',
       headers: getHeaders(),
       body: JSON.stringify({

@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { extractMoySkladPrices, waitForMoySkladSlot } from '@/lib/moysklad-pricing';
 import { revalidatePath } from 'next/cache';
 import { cancelAndRefundOrder } from '@/lib/order-cancellation';
 import { client, isDbConfigured } from '@/db';
@@ -22,6 +23,7 @@ async function fetchMoySkladWithRetry(url: string, options: RequestInit = {}, ma
   let attempt = 0;
   while (attempt < maxRetries) {
     attempt++;
+    await waitForMoySkladSlot(350);
     const res = await fetch(url, options);
     if (res.status === 429) {
       const retryMs = Number(res.headers.get('X-Lognex-Retry-TimeInterval')) || 2500;
@@ -31,6 +33,7 @@ async function fetchMoySkladWithRetry(url: string, options: RequestInit = {}, ma
     }
     return res;
   }
+  await waitForMoySkladSlot(350);
   return fetch(url, options);
 }
 
@@ -56,16 +59,27 @@ async function syncProductFromMoySklad(
     }
 
     const p = await res.json();
-    const productId = p.id;
+    await syncParsedProductToNeon(p, sql, options);
+  } catch (err) {
+    console.error(`[MoySklad Webhook ERROR] Failed syncing product ${productHref}:`, err);
+  }
+}
+
+async function syncParsedProductToNeon(
+  p: any,
+  sql: any,
+  options: {
+    preserveStock?: boolean;
+    fallbackStoreStock?: { storeId: string; qty: number };
+  } = {}
+) {
+  try {
+    const productId = p?.id;
     if (!productId) return;
 
-    // Extract price
-    let price = 0;
-    if (Array.isArray(p.salePrices) && p.salePrices.length > 0) {
-      const defaultPrice =
-        p.salePrices.find((sp: any) => sp.priceType?.name === 'Цена продажи') || p.salePrices[0];
-      price = (defaultPrice?.value || 0) / 100;
-    }
+    // Extract both retail and wholesale prices
+    const { retailPrice: baseRetailPrice, wholesalePrice } = extractMoySkladPrices(p.salePrices);
+    let price = baseRetailPrice;
 
     // Extract Category from MoySklad productFolder
     let category = p.productFolder?.name || 'Автозапчасти';
@@ -73,15 +87,41 @@ async function syncProductFromMoySklad(
       category = 'Автозапчасти';
     }
 
-    // Deterministic 5% round sale price calculation
+    // Preserve active manual discounted_products override if present
     let oldPrice: number | null = null;
-    let hashNum = 0;
-    for (let i = 0; i < productId.length; i++) hashNum = (hashNum * 31 + productId.charCodeAt(i)) >>> 0;
-    if ((hashNum % 100) < 5 && price >= 1000) {
-      const rawTarget = price * 1.25;
-      if (price < 2000) oldPrice = Math.ceil(rawTarget / 100) * 100;
-      else if (price < 10000) oldPrice = Math.ceil(rawTarget / 500) * 500;
-      else oldPrice = Math.ceil(rawTarget / 1000) * 1000;
+    let hasManualDiscountOverride = false;
+    try {
+      const discRows = await sql`
+        SELECT discount_type, discounted_price, original_price, display_old_price
+        FROM discounted_products
+        WHERE product_id = ${productId}
+        LIMIT 1;
+      `;
+      if (discRows && discRows.length > 0) {
+        const dType = discRows[0].discount_type;
+        const discPrice = Number(discRows[0].discounted_price);
+        const orig = Number(discRows[0].display_old_price || discRows[0].original_price) || baseRetailPrice;
+        if (dType === 'real' && discPrice > 0) {
+          hasManualDiscountOverride = true;
+          price = discPrice;
+          oldPrice = orig > price ? orig : null;
+        } else if (dType === 'marketing') {
+          hasManualDiscountOverride = true;
+          oldPrice = orig > price ? orig : null;
+        }
+      }
+    } catch {}
+
+    // Deterministic 5% round sale price calculation (when no manual discounted_products override is active)
+    if (!hasManualDiscountOverride) {
+      let hashNum = 0;
+      for (let i = 0; i < productId.length; i++) hashNum = (hashNum * 31 + productId.charCodeAt(i)) >>> 0;
+      if ((hashNum % 100) < 5 && price >= 1000) {
+        const rawTarget = price * 1.25;
+        if (price < 2000) oldPrice = Math.ceil(rawTarget / 100) * 100;
+        else if (price < 10000) oldPrice = Math.ceil(rawTarget / 500) * 500;
+        else oldPrice = Math.ceil(rawTarget / 1000) * 1000;
+      }
     }
 
     // Extract OEM
@@ -212,13 +252,14 @@ async function syncProductFromMoySklad(
     // UPSERT directly into Neon Postgres
     await sql`
       INSERT INTO my_sklad_products (
-        id, title, price, old_price, stock_quantity, in_stock,
+        id, title, price, wholesale_price, old_price, stock_quantity, in_stock,
         stock_podval, in_stock_podval, stock_total, in_stock_total, stocks_by_store,
         brand, category, original_oem, clean_oem_number, image, images, specs, description, updated_at
       ) VALUES (
         ${productId},
         ${p.name},
         ${price},
+        ${wholesalePrice},
         ${oldPrice},
         ${stockQuantity},
         ${inStock},
@@ -240,6 +281,7 @@ async function syncProductFromMoySklad(
       ON CONFLICT (id) DO UPDATE SET
         title = EXCLUDED.title,
         price = EXCLUDED.price,
+        wholesale_price = EXCLUDED.wholesale_price,
         old_price = EXCLUDED.old_price,
         stock_quantity = EXCLUDED.stock_quantity,
         in_stock = EXCLUDED.in_stock,
@@ -269,7 +311,7 @@ async function syncProductFromMoySklad(
       revalidatePath(`/product/${productId}`);
     } catch {}
   } catch (err) {
-    console.error(`[MoySklad Webhook] Error syncing product from ${productHref}:`, err);
+    console.error(`[MoySklad Webhook] Error syncing product ${p?.id || ''}:`, err);
   }
 }
 
@@ -476,8 +518,8 @@ export async function POST(request: Request) {
 
     // Filter and sanitize events with strict Account ID and URL validation
     const validEvents = events.filter((ev: any) => {
-      if (ev.accountId && ev.accountId !== MOYSKLAD_ACCOUNT_ID) {
-        console.warn(`[MoySklad Webhook Security] Dropped event with untrusted accountId: ${ev.accountId}`);
+      if (ev.accountId !== MOYSKLAD_ACCOUNT_ID) {
+        console.warn(`[MoySklad Webhook Security] Dropped event with missing/untrusted accountId: ${ev.accountId}`);
         return false;
       }
       const href = ev.meta?.href;
@@ -564,25 +606,76 @@ export async function POST(request: Request) {
         return true;
       });
 
-      // Handle deletions
+      // Handle deletions (verify product truly gone/archived in MoySklad before deleting from DB)
       const deletions = uniqueProductEvents.filter((ev: any) => ev.action === 'DELETE');
       for (const del of deletions) {
         const pId = del.meta.href.split('/').pop();
         if (pId) {
-          await sql`DELETE FROM my_sklad_products WHERE id = ${pId};`;
-          results.push({ action: 'deleted', id: pId });
+          let confirmedMissing = false;
+          try {
+            const checkRes = await fetchMoySkladWithRetry(del.meta.href, { headers: getMoySkladHeaders() });
+            if (checkRes.status === 404) {
+              confirmedMissing = true;
+            } else if (checkRes.ok) {
+              const checkData = await checkRes.json().catch(() => null);
+              if (checkData?.archived) confirmedMissing = true;
+            }
+          } catch {}
+          if (confirmedMissing) {
+            await sql`DELETE FROM my_sklad_products WHERE id = ${pId};`;
+            results.push({ action: 'deleted', id: pId });
+          } else {
+            results.push({ action: 'delete_skipped_still_active', id: pId });
+          }
         }
       }
 
-      // Handle upserts strictly sequentially with safe 400ms pacing and stock preservation
+      // Handle upserts in chunks of 25 via ?filter=id=... with paced rate limiting
       const upserts = uniqueProductEvents.filter((ev: any) => ev.action === 'CREATE' || ev.action === 'UPDATE');
-      for (let i = 0; i < upserts.length; i++) {
-        const ev = upserts[i];
+      const batchable: Array<{ id: string; href: string }> = [];
+      const fallbackEvents: any[] = [];
+
+      for (const ev of upserts) {
+        const match = typeof ev?.meta?.href === 'string'
+          ? ev.meta.href.match(/\/entity\/product\/([a-f0-9-]+)$/i)
+          : null;
+        if (match && match[1]) {
+          batchable.push({ id: match[1], href: ev.meta.href });
+        } else {
+          fallbackEvents.push(ev);
+        }
+      }
+
+      const CHUNK_SIZE = 25;
+      for (let i = 0; i < batchable.length; i += CHUNK_SIZE) {
+        const chunk = batchable.slice(i, i + CHUNK_SIZE);
+        const filterStr = chunk.map((c) => `id=${c.id}`).join(';');
+        try {
+          const batchUrl = `https://api.moysklad.ru/api/remap/1.2/entity/product?filter=${filterStr}&expand=images,supplier,productFolder&limit=${CHUNK_SIZE}`;
+          const batchRes = await fetchMoySkladWithRetry(batchUrl, { headers: getMoySkladHeaders() });
+          if (batchRes.ok) {
+            const batchData = await batchRes.json();
+            const rows = Array.isArray(batchData.rows) ? batchData.rows : [];
+            for (const p of rows) {
+              await syncParsedProductToNeon(p, sql, { preserveStock: true });
+              results.push({ action: 'upserted', id: p.id });
+            }
+            continue;
+          }
+        } catch (chunkErr) {
+          console.warn('[MoySklad Webhook Batch Fallback]:', chunkErr);
+        }
+
+        // Fallback to single fetches if batch query fails
+        for (const c of chunk) {
+          await syncProductFromMoySklad(c.href, sql, { preserveStock: true });
+          results.push({ action: 'upserted', href: c.href });
+        }
+      }
+
+      for (const ev of fallbackEvents) {
         await syncProductFromMoySklad(ev.meta.href, sql, { preserveStock: true });
         results.push({ action: 'upserted', href: ev.meta.href });
-        if (i < upserts.length - 1) {
-          await new Promise((r) => setTimeout(r, 400));
-        }
       }
     }
 

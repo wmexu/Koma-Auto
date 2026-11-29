@@ -8,7 +8,7 @@ import { verifyStaffSession, getVerifiedCallerUid } from '@/lib/admin-auth';
 export async function POST(request: Request) {
   try {
     const body = await request.json();
-    const { userId, targetClientType = 'retail' } = body;
+    const { userId } = body;
 
     if (!userId) {
       return NextResponse.json({ error: 'Идентификатор пользователя не указан' }, { status: 400 });
@@ -30,12 +30,25 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'База данных недоступна' }, { status: 503 });
     }
 
-    const newRole = targetClientType === 'wholesale' ? 'wholesale' : 'customer';
+    const existingRows = await client`
+      SELECT role FROM users WHERE id = ${userId} LIMIT 1;
+    `;
+    if (!existingRows || existingRows.length === 0) {
+      return NextResponse.json({ error: 'Пользователь не найден' }, { status: 404 });
+    }
+
+    const currentRole = existingRows[0].role;
+    if (!['courier', 'cashier', 'manager', 'director'].includes(currentRole)) {
+      return NextResponse.json({ error: 'Снятие роли доступно только для персонала' }, { status: 403 });
+    }
+
+    // Self-deactivation can never promote to wholesale; always revert strictly to retail customer.
+    const newRole = 'customer';
 
     // 1. Downgrade in Neon PostgreSQL
     await client`
       UPDATE users
-      SET role = ${newRole}, updated_at = NOW()
+      SET role = ${newRole}, client_type = 'retail', updated_at = NOW()
       WHERE id = ${userId};
     `;
 
@@ -43,7 +56,7 @@ export async function POST(request: Request) {
     try {
       await setDoc(
         doc(db, 'users', userId),
-        { role: newRole, clientType: targetClientType, updatedAt: new Date().toISOString() },
+        { role: newRole, clientType: 'retail', updatedAt: new Date().toISOString() },
         { merge: true }
       );
     } catch (fbErr) {
@@ -56,7 +69,7 @@ export async function POST(request: Request) {
       action: 'ROLE_REVOKED',
       entityType: 'user',
       entityId: userId,
-      details: { revertedToRole: newRole, targetClientType },
+      details: { revertedToRole: newRole, clientType: 'retail' },
       ipAddress: request.headers.get('x-forwarded-for') || null,
     });
 
@@ -64,7 +77,7 @@ export async function POST(request: Request) {
       success: true,
       message: 'Вы успешно вышли из статуса сотрудника',
       role: newRole,
-      clientType: targetClientType,
+      clientType: 'retail',
     });
   } catch (error: any) {
     console.error('[RoleDeactivate Error]:', error);

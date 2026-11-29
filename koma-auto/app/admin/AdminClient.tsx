@@ -169,6 +169,10 @@ export default function AdminClient() {
   // Kill Switch & Warehouse state
   const [killSwitchActive, setKillSwitchActive] = useState(false);
   const [isKillSwitchModalOpen, setIsKillSwitchModalOpen] = useState(false);
+  const [wholesalePricesEnabled, setWholesalePricesEnabled] = useState(false);
+  const [isWholesaleSwitchModalOpen, setIsWholesaleSwitchModalOpen] = useState(false);
+  const [stockBonusEnabled, setStockBonusEnabled] = useState(false);
+  const [isStockBonusModalOpen, setIsStockBonusModalOpen] = useState(false);
   const [activeWarehouse, setActiveWarehouse] = useState('Car City 1 ярус Подвал');
   const AVAILABLE_STORES = [
     { id: '4240a87a-4ea5-11f1-0a80-1b5c0008497a', name: 'Car City 1 ярус Подвал' },
@@ -256,6 +260,8 @@ export default function AdminClient() {
       .then(data => {
         if (data.success && data.settings) {
           setKillSwitchActive(Boolean(data.settings.killSwitchActive));
+          setWholesalePricesEnabled(Boolean(data.settings.wholesalePricesEnabled));
+          setStockBonusEnabled(Boolean(data.settings.stockBonusEnabled));
           if (data.settings.activeWarehouse?.name) {
             setActiveWarehouse(data.settings.activeWarehouse.name);
           }
@@ -365,7 +371,7 @@ export default function AdminClient() {
       if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
         if (activeTab === 'orders') {
           loadOrders(true);
-        } else if (activeTab === 'users' && isDirector) {
+        } else if (activeTab === 'users' && (isDirector || isManager)) {
           loadUsers();
         }
       }
@@ -409,7 +415,7 @@ export default function AdminClient() {
             email: data.email,
             fullName: data.name || data.fullName || null,
             phone: data.phone || null,
-            role: data.role || (data.clientType === 'wholesale' ? 'wholesale' : 'customer'),
+            role: 'customer',
             createdAt: data.createdAt || null,
           });
         }
@@ -447,7 +453,7 @@ export default function AdminClient() {
 
   // Load users from PostgreSQL
   const loadUsers = async () => {
-    if (!isDirector || !user?.uid) return;
+    if ((!isDirector && !isManager) || !user?.uid) return;
 
     adminFetch(`/api/admin/users?audience=${userAudienceFilter}&q=${encodeURIComponent(userSearchQuery)}`)
       .then(res => res.json())
@@ -461,7 +467,7 @@ export default function AdminClient() {
     if (activeTab === 'users' && (isDirector || isManager) && user?.uid) {
       loadUsers();
     }
-  }, [activeTab, userAudienceFilter, userSearchQuery, isDirector, user?.uid]);
+  }, [activeTab, userAudienceFilter, userSearchQuery, isDirector, isManager, user?.uid]);
 
   // Load tokens when on tab
   const loadTokens = () => {
@@ -833,27 +839,66 @@ export default function AdminClient() {
     return () => window.removeEventListener('click', handleOutsideClick);
   }, [activeMenuOrderId]);
 
-  // Handle Kill Switch Toggle
-  const handleToggleKillSwitch = async () => {
-    const nextState = !killSwitchActive;
+  const toggleDirectorSwitch = async (
+    key: 'kill_switch_active' | 'wholesale_prices_enabled' | 'stock_bonus_enabled',
+    nextState: boolean,
+    onSuccess: (val: boolean) => void,
+    message: string,
+    toastType: 'success' | 'error' | 'info'
+  ) => {
     try {
       const res = await adminFetch('/api/admin/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          key: 'kill_switch_active',
+          key,
           value: nextState,
           staffUserId: user?.uid,
         }),
       });
       const data = await res.json();
       if (data.success) {
-        setKillSwitchActive(nextState);
-        addToast(nextState ? 'Приём новых заказов заблокирован' : 'Приём заказов возобновлен', nextState ? 'error' : 'success');
+        onSuccess(nextState);
+        addToast(message, toastType);
+      } else {
+        addToast(data.error || 'Ошибка переключения', 'error');
       }
-    } catch (e) {
+    } catch {
       addToast('Ошибка переключения', 'error');
     }
+  };
+
+  const handleToggleKillSwitch = () => {
+    const nextState = !killSwitchActive;
+    return toggleDirectorSwitch(
+      'kill_switch_active',
+      nextState,
+      setKillSwitchActive,
+      nextState ? 'Приём новых заказов заблокирован' : 'Приём заказов возобновлен',
+      nextState ? 'error' : 'success'
+    );
+  };
+
+  const handleToggleWholesaleSwitch = () => {
+    const nextState = !wholesalePricesEnabled;
+    return toggleDirectorSwitch(
+      'wholesale_prices_enabled',
+      nextState,
+      setWholesalePricesEnabled,
+      nextState ? 'Оптовые цены для оптовиков включены' : 'Оптовые цены для оптовиков отключены',
+      nextState ? 'success' : 'info'
+    );
+  };
+
+  const handleToggleStockBonusSwitch = () => {
+    const nextState = !stockBonusEnabled;
+    return toggleDirectorSwitch(
+      'stock_bonus_enabled',
+      nextState,
+      setStockBonusEnabled,
+      nextState ? 'Бонус +5 шт. к наличию включён' : 'Бонус +5 шт. к наличию отключён',
+      nextState ? 'success' : 'info'
+    );
   };
 
 
@@ -1227,6 +1272,7 @@ export default function AdminClient() {
   const roleLabels = {
     director: 'Директор (SuperAdmin)',
     manager: 'Менеджер склада',
+    cashier: 'Кассир',
     courier: 'Курьер доставки',
     wholesale: 'Оптовый покупатель',
     customer: 'Розничный покупатель',
@@ -1235,6 +1281,7 @@ export default function AdminClient() {
   const roleBadgeClass = {
     director: styles.roleDirector,
     manager: styles.roleManager,
+    cashier: styles.roleCourier,
     courier: styles.roleCourier,
     wholesale: '',
     customer: '',
@@ -2646,7 +2693,11 @@ export default function AdminClient() {
                         <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
                           <select
                             value={u.role}
-                            disabled={updatingRoleId === u.id || (u.id === 'ohwKkhkKHmdaI5CkbcGJcunNuID2' && u.role === 'director')}
+                            disabled={
+                              updatingRoleId === u.id ||
+                              (u.id === 'ohwKkhkKHmdaI5CkbcGJcunNuID2' && u.role === 'director') ||
+                              (!isDirector && ['manager', 'director', 'cashier'].includes(u.role))
+                            }
                             title={u.id === 'ohwKkhkKHmdaI5CkbcGJcunNuID2' ? 'Основной аккаунт директора защищен' : undefined}
                             onClick={e => e.stopPropagation()}
                             onChange={e => {
@@ -2658,7 +2709,7 @@ export default function AdminClient() {
                               borderRadius: '6px',
                               border: '1px solid #cbd5e1',
                               fontSize: '12px',
-                              cursor: updatingRoleId === u.id ? 'wait' : (u.id === 'ohwKkhkKHmdaI5CkbcGJcunNuID2' ? 'not-allowed' : 'pointer'),
+                              cursor: updatingRoleId === u.id ? 'wait' : (u.id === 'ohwKkhkKHmdaI5CkbcGJcunNuID2' || (!isDirector && ['manager', 'director', 'cashier'].includes(u.role)) ? 'not-allowed' : 'pointer'),
                               backgroundColor: updatingRoleId === u.id ? '#f1f5f9' : '#ffffff',
                               fontWeight: 500,
                             }}
@@ -2666,8 +2717,13 @@ export default function AdminClient() {
                             <option value="customer">Розничный</option>
                             <option value="wholesale">Оптовый</option>
                             <option value="courier">Курьер</option>
-                            <option value="manager">Менеджер</option>
-                            <option value="director">Директор</option>
+                            {isDirector && (
+                              <>
+                                <option value="cashier">Кассир</option>
+                                <option value="manager">Менеджер</option>
+                                <option value="director">Директор</option>
+                              </>
+                            )}
                           </select>
                           {updatingRoleId === u.id && (
                             <span style={{ fontSize: '11px', color: '#0ea5e9' }}>...</span>
@@ -2679,6 +2735,7 @@ export default function AdminClient() {
                           type="button"
                           className={styles.deleteUserBtn}
                           disabled={
+                            !isDirector ||
                             isDeletingUser ||
                             u.id === 'ohwKkhkKHmdaI5CkbcGJcunNuID2' ||
                             u.id === '09aENK2sWTYNE16eqVa1g5fBV9E2' ||
@@ -2687,9 +2744,11 @@ export default function AdminClient() {
                             u.id === user?.uid
                           }
                           title={
-                            u.id === 'ohwKkhkKHmdaI5CkbcGJcunNuID2' || u.id === '09aENK2sWTYNE16eqVa1g5fBV9E2' || u.email === 'acooldumb123@gmail.com' || u.email === 'kamoliddint@gmail.com'
-                              ? 'Основной аккаунт директора защищен'
-                              : 'Удалить пользователя'
+                            !isDirector
+                              ? 'Удаление доступно только Директору'
+                              : u.id === 'ohwKkhkKHmdaI5CkbcGJcunNuID2' || u.id === '09aENK2sWTYNE16eqVa1g5fBV9E2' || u.email === 'acooldumb123@gmail.com' || u.email === 'kamoliddint@gmail.com'
+                                ? 'Основной аккаунт директора защищен'
+                                : 'Удалить пользователя'
                           }
                           onClick={e => {
                             e.stopPropagation();
@@ -2809,7 +2868,7 @@ export default function AdminClient() {
                   {!isDirector && (
                     <div className={styles.managerNoticeBadge}>
                       <Lock size={14} />
-                      <span>Управление приёмом заказов и складом доступно только Директору</span>
+                      <span>Управление приёмом заказов, оптовыми ценами и складом доступно только Директору</span>
                     </div>
                   )}
                   <h2 className={styles.settingsCardTitle}>Системное управление приёмом заказов</h2>
@@ -2841,6 +2900,68 @@ export default function AdminClient() {
                       title={isDirector ? "Нажмите для переключения режима работы магазина" : "Доступно только Директору"}
                     >
                       <input type="checkbox" checked={!killSwitchActive} readOnly disabled={!isDirector} />
+                      <span className={styles.toggleSlider}></span>
+                    </label>
+                  </div>
+
+                  <div className={styles.settingsRow}>
+                    <div className={styles.settingsRowLeft}>
+                      <div className={styles.settingsRowTitle}>
+                        Оптовые цены для оптовиков:{' '}
+                        {wholesalePricesEnabled ? (
+                          <span style={{ color: '#10b981', fontWeight: 800 }}>Включено</span>
+                        ) : (
+                          <span style={{ color: '#d97706', fontWeight: 800 }}>Отключено</span>
+                        )}
+                      </div>
+                      <div className={styles.settingsRowDesc}>
+                        {wholesalePricesEnabled
+                          ? 'Прямо сейчас оптовики видят оптовые цены. Отключите эту опцию, чтобы всем оптовикам отображались розничные цены'
+                          : 'Прямо сейчас оптовики видят розничные цены. Включите эту опцию, чтобы всем оптовикам отображались оптовые цены'}
+                      </div>
+                    </div>
+
+                    {/* Animated Toggle Switch */}
+                    <label
+                      className={styles.toggleSwitch}
+                      onClick={(e) => {
+                        e.preventDefault();
+                        if (isDirector) setIsWholesaleSwitchModalOpen(true);
+                      }}
+                      title={isDirector ? "Нажмите для переключения оптовых цен" : "Доступно только Директору"}
+                    >
+                      <input type="checkbox" checked={wholesalePricesEnabled} readOnly disabled={!isDirector} />
+                      <span className={styles.toggleSlider}></span>
+                    </label>
+                  </div>
+
+                  <div className={styles.settingsRow}>
+                    <div className={styles.settingsRowLeft}>
+                      <div className={styles.settingsRowTitle}>
+                        +5 шт. к наличию товаров:{' '}
+                        {stockBonusEnabled ? (
+                          <span style={{ color: '#10b981', fontWeight: 800 }}>Включено</span>
+                        ) : (
+                          <span style={{ color: '#d97706', fontWeight: 800 }}>Отключено</span>
+                        )}
+                      </div>
+                      <div className={styles.settingsRowDesc}>
+                        {stockBonusEnabled
+                          ? 'Прямо сейчас ко всем товарам в наличии визуально добавляется +5 шт. Отключите эту опцию, чтобы отображался точный остаток.'
+                          : 'Прямо сейчас покупатели видят точный остаток на складе. Включите эту опцию, чтобы ко всем товарам в наличии добавлялось +5 шт.'}
+                      </div>
+                    </div>
+
+                    {/* Animated Toggle Switch */}
+                    <label
+                      className={styles.toggleSwitch}
+                      onClick={(e) => {
+                        e.preventDefault();
+                        if (isDirector) setIsStockBonusModalOpen(true);
+                      }}
+                      title={isDirector ? "Нажмите для переключения +5 шт. к наличию" : "Доступно только Директору"}
+                    >
+                      <input type="checkbox" checked={stockBonusEnabled} readOnly disabled={!isDirector} />
                       <span className={styles.toggleSlider}></span>
                     </label>
                   </div>
@@ -3256,6 +3377,82 @@ export default function AdminClient() {
                   onClick={async () => {
                     await handleToggleKillSwitch();
                     setIsKillSwitchModalOpen(false);
+                  }}
+                >
+                  Подтвердить
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* MODAL 4: WHOLESALE PRICES MASTER SWITCH CONFIRMATION MODAL */}
+        {isWholesaleSwitchModalOpen && (
+          <div className={styles.modalOverlay} onClick={() => setIsWholesaleSwitchModalOpen(false)}>
+            <div className={styles.modalCard} onClick={e => e.stopPropagation()} style={{ maxWidth: '480px' }}>
+              <h3 className={styles.modalTitle}>
+                {wholesalePricesEnabled ? 'Отключить оптовые цены для оптовиков?' : 'Включить оптовые цены для оптовиков?'}
+              </h3>
+              <p className={styles.modalDesc} style={{ fontSize: '14px', lineHeight: 1.5, color: '#475569' }}>
+                {wholesalePricesEnabled
+                  ? 'Прямо сейчас оптовики видят оптовые цены. Отключите эту опцию, чтобы всем оптовикам отображались розничные цены'
+                  : 'Прямо сейчас оптовики видят розничные цены. Включите эту опцию, чтобы всем оптовикам отображались оптовые цены'}
+              </p>
+              <div className={styles.modalFooter} style={{ marginTop: '24px' }}>
+                <button
+                  type="button"
+                  className={styles.cancelBtn}
+                  onClick={() => setIsWholesaleSwitchModalOpen(false)}
+                >
+                  Отмена
+                </button>
+                <button
+                  type="button"
+                  className={styles.submitBtn}
+                  style={{
+                    background: wholesalePricesEnabled ? '#d97706' : 'var(--color-navy-gradient)',
+                  }}
+                  onClick={async () => {
+                    await handleToggleWholesaleSwitch();
+                    setIsWholesaleSwitchModalOpen(false);
+                  }}
+                >
+                  Подтвердить
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* MODAL 5: STOCK BONUS (+5) SWITCH CONFIRMATION MODAL */}
+        {isStockBonusModalOpen && (
+          <div className={styles.modalOverlay} onClick={() => setIsStockBonusModalOpen(false)}>
+            <div className={styles.modalCard} onClick={e => e.stopPropagation()} style={{ maxWidth: '480px' }}>
+              <h3 className={styles.modalTitle}>
+                {stockBonusEnabled ? 'Отключить +5 шт. к наличию?' : 'Включить +5 шт. к наличию?'}
+              </h3>
+              <p className={styles.modalDesc} style={{ fontSize: '14px', lineHeight: 1.5, color: '#475569' }}>
+                {stockBonusEnabled
+                  ? 'Прямо сейчас ко всем товарам в наличии визуально добавляется +5 шт. Отключите эту опцию, чтобы отображался точный остаток.'
+                  : 'Прямо сейчас покупатели видят точный остаток на складе. Включите эту опцию, чтобы ко всем товарам в наличии добавлялось +5 шт.'}
+              </p>
+              <div className={styles.modalFooter} style={{ marginTop: '24px' }}>
+                <button
+                  type="button"
+                  className={styles.cancelBtn}
+                  onClick={() => setIsStockBonusModalOpen(false)}
+                >
+                  Отмена
+                </button>
+                <button
+                  type="button"
+                  className={styles.submitBtn}
+                  style={{
+                    background: stockBonusEnabled ? '#d97706' : 'var(--color-navy-gradient)',
+                  }}
+                  onClick={async () => {
+                    await handleToggleStockBonusSwitch();
+                    setIsStockBonusModalOpen(false);
                   }}
                 >
                   Подтвердить

@@ -17,6 +17,7 @@ export const mySkladProducts = pgTable("my_sklad_products", {
   id: varchar("id", { length: 255 }).primaryKey(), // ID из МоегоСклада (UUID)
   title: text("title").notNull(),
   price: numeric("price").notNull(),
+  wholesalePrice: numeric("wholesale_price"),
   oldPrice: numeric("old_price"),
   stockQuantity: integer("stock_quantity").notNull().default(0), // Активный остаток (согласно выбранному складу)
   inStock: boolean("in_stock").notNull().default(false),
@@ -112,6 +113,7 @@ export const users = pgTable("users", {
   fullName: varchar("full_name", { length: 255 }),
   phone: varchar("phone", { length: 50 }),
   role: varchar("role", { length: 50 }).notNull().default("customer"),
+  clientType: varchar("client_type", { length: 50 }).default("retail"),
   isBlocked: boolean("is_blocked").notNull().default(false),
   failedCodeAttempts: integer("failed_code_attempts").notNull().default(0),
   blockedUntil: timestamp("blocked_until"),
@@ -144,6 +146,7 @@ export const orders = pgTable("orders", {
   deliveryAddress: text("delivery_address"),
   city: varchar("city", { length: 100 }),
   items: jsonb("items").$type<any[]>().default([]),
+  pricingTier: varchar("pricing_tier", { length: 20 }).notNull().default("retail"),
   warehouseId: varchar("warehouse_id", { length: 100 }).default("car_city_podval"),
   completedAt: timestamp("completed_at"),
   completedByUserId: varchar("completed_by_user_id", { length: 255 }).references(() => users.id),

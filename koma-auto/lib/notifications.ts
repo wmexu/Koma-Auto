@@ -9,6 +9,7 @@ import { Order } from './order-types';
  * all field data and user account details without AI fluff.
  */
 export function formatOrderReport(order: Order): string {
+  const isWholesaleOrder = order.pricingTier === 'wholesale';
   const isCourier = order.deliveryMethod === 'courier';
   const deliveryLabel = isCourier
     ? 'Курьерская доставка'
@@ -60,7 +61,8 @@ export function formatOrderReport(order: Order): string {
     ? `• Платежная система: Kaspi Pay\n• Номер Kaspi: ${order.kaspiPhone || order.customer.phone}\n• Статус платежа: ${order.status === 'paid' ? 'ОПЛАЧЕН' : 'ОЖИДАЕТ ОПЛАТЫ'}`
     : `• Платежный шлюз: Halyk ePay\n• Чек ePay: ${receiptUrl}`;
 
-  return `${kaspiPhonePrefix}ЗАКАЗ №${order.id}: ${statusLabel}
+  const wholesalePrefix = isWholesaleOrder ? '[ОПТОВЫЙ ЗАКАЗ]\n' : '';
+  return `${wholesalePrefix}${kaspiPhonePrefix}ЗАКАЗ №${order.id}: ${statusLabel}
 
 Оплата:
 • Способ: ${paymentMethodLabel}
