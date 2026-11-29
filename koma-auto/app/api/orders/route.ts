@@ -482,27 +482,71 @@ export async function GET(request: Request) {
 export async function PATCH(request: Request) {
   try {
     const body = await request.json();
-    const { orderId, status, order: clientOrder } = body as {
+    const { orderId, status } = body as {
       orderId: string;
       status: OrderStatus;
-      order?: Order;
     };
 
     if (!orderId || !status) {
       return NextResponse.json({ error: 'orderId и status обязательны' }, { status: 400 });
     }
 
-    // Fetch existing order from Firestore (or fallback from clientOrder)
-    let targetOrder: Order | null = clientOrder ? { ...clientOrder, id: orderId } : null;
+    // Zero-Trust: Load authoritative order strictly from Neon PostgreSQL / Firestore (NEVER trust body.order)
+    let dbOrderRow: any = null;
+    let dbOrder: Order | null = null;
+    if (isDbConfigured() && client) {
+      try {
+        const ordRows = await client`
+          SELECT * FROM orders WHERE id = ${String(orderId)} OR invoice_id = ${String(orderId)} LIMIT 1;
+        `;
+        if (ordRows && ordRows.length > 0) {
+          dbOrderRow = ordRows[0];
+          let items: any[] = [];
+          if (Array.isArray(dbOrderRow.items)) items = dbOrderRow.items;
+          else if (typeof dbOrderRow.items === 'string') {
+            try { items = JSON.parse(dbOrderRow.items); } catch {}
+          }
+          dbOrder = {
+            id: String(orderId),
+            invoiceId: dbOrderRow.invoice_id || String(orderId),
+            createdAt: dbOrderRow.created_at ? new Date(dbOrderRow.created_at).toISOString() : new Date().toISOString(),
+            expiresAt: new Date(Date.now() + 20 * 60 * 1000).toISOString(),
+            status: dbOrderRow.payment_status === 'paid' ? 'paid' : 'pending',
+            amount: Number(dbOrderRow.amount) || 0,
+            itemsPrice: Number(dbOrderRow.items_price) || Number(dbOrderRow.amount) || 0,
+            deliveryCost: Number(dbOrderRow.delivery_cost) || 0,
+            pricingTier: dbOrderRow.pricing_tier === 'wholesale' ? 'wholesale' : 'retail',
+            deliveryMethod: (dbOrderRow.delivery_method as any) || 'pickup',
+            address: dbOrderRow.delivery_address || 'Самовывоз: Car City',
+            city: dbOrderRow.city || 'Алматы',
+            customer: {
+              name: dbOrderRow.customer_name || 'Покупатель',
+              phone: dbOrderRow.customer_phone || '',
+              email: dbOrderRow.customer_email || '',
+            },
+            paymentMethod: (dbOrderRow.payment_method as any) || 'online',
+            items,
+            userId: dbOrderRow.user_id || null,
+            notificationSent: dbOrderRow.payment_status === 'paid',
+          };
+        }
+      } catch (dbErr) {
+        console.warn('[Orders PATCH] Neon read failed:', dbErr);
+      }
+    }
+
+    let fsOrder: Order | null = null;
     try {
       const orderRef = doc(db, 'orders', orderId);
       const snap = await getDoc(orderRef);
       if (snap.exists()) {
-        targetOrder = snap.data() as Order;
+        fsOrder = snap.data() as Order;
       }
     } catch (fbErr) {
       console.warn('[Orders PATCH] Firestore read failed:', fbErr);
     }
+
+    const targetOrder: Order | null = dbOrder || fsOrder;
 
     // STRICT ZERO-TRUST SECURITY GATE:
     // Only two status transitions are permitted via this endpoint:
@@ -519,62 +563,30 @@ export async function PATCH(request: Request) {
         );
       }
 
-      // Check if already paid in Neon DB to prevent duplicate Telegram/MoySklad alerts
-      let alreadyPaid = false;
-      if (isDbConfigured() && client) {
-        try {
-          const checkPaid = await client`SELECT payment_status FROM orders WHERE id = ${orderId} LIMIT 1;`;
-          if (checkPaid && checkPaid.length > 0 && checkPaid[0].payment_status === 'paid') {
-            alreadyPaid = true;
-          }
-        } catch {}
+      const expectedOrderAmount = Number(dbOrderRow?.amount ?? fsOrder?.amount ?? 0);
+      if (expectedOrderAmount > 0 && (!epayCheck.amount || Number(epayCheck.amount) < expectedOrderAmount)) {
+        console.warn(
+          `[Security Alert] Rejected payment with insufficient amount for order ${orderId}: paid=${epayCheck.amount}, expected=${expectedOrderAmount}`
+        );
+        return NextResponse.json(
+          { error: 'Отказано: оплаченная сумма не совпадает с суммой заказа' },
+          { status: 403 }
+        );
       }
+
+      const alreadyPaid = String(dbOrderRow?.payment_status || '').toLowerCase() === 'paid';
 
       if (alreadyPaid) {
         console.log(`[Orders PATCH] Order #${orderId} already processed as paid. Skipping duplicate notification.`);
       } else {
         if (targetOrder) {
-          if (epayCheck.amount && epayCheck.amount > 0) {
-            targetOrder.amount = epayCheck.amount;
-          }
-          await notifyMoySkladOrderPaid(targetOrder);
+          await notifyMoySkladOrderPaid({
+            ...targetOrder,
+            status: 'paid',
+            notificationSent: true,
+          });
         } else {
-          // Attempt lookup in Neon DB before using fallback
-          let dbFallback: Order | null = null;
-          if (isDbConfigured() && client) {
-            try {
-              const ordRows = await client`SELECT * FROM orders WHERE id = ${orderId} LIMIT 1;`;
-              if (ordRows && ordRows.length > 0) {
-                const r = ordRows[0];
-                let items: any[] = [];
-                if (Array.isArray(r.items)) items = r.items;
-                else if (typeof r.items === 'string') {
-                  try { items = JSON.parse(r.items); } catch {}
-                }
-                dbFallback = {
-                  id: orderId,
-                  invoiceId: orderId,
-                  createdAt: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
-                  expiresAt: new Date(Date.now() + 20 * 60 * 1000).toISOString(),
-                  status: 'paid',
-                  amount: epayCheck.amount || Number(r.amount) || 0,
-                  itemsPrice: Number(r.items_price) || Number(r.amount) || 0,
-                  deliveryCost: Number(r.delivery_cost) || 0,
-                  pricingTier: r.pricing_tier === 'wholesale' ? 'wholesale' : 'retail',
-                  deliveryMethod: (r.delivery_method as any) || 'pickup',
-                  address: r.delivery_address || 'Самовывоз: Car City',
-                  city: r.city || 'Алматы',
-                  customer: { name: r.customer_name || 'Покупатель', phone: r.customer_phone || '', email: r.customer_email || '' },
-                  paymentMethod: (r.payment_method as any) || 'online',
-                  items,
-                  userId: r.user_id || null,
-                  notificationSent: true,
-                };
-              }
-            } catch {}
-          }
-
-          const fallbackOrder: Order = dbFallback || {
+          const fallbackOrder: Order = {
             id: orderId,
             invoiceId: orderId,
             createdAt: new Date().toISOString(),
@@ -585,7 +597,11 @@ export async function PATCH(request: Request) {
             deliveryCost: 0,
             deliveryMethod: 'pickup',
             address: 'Адрес из заказа',
-            customer: { name: 'Покупатель', phone: '' },
+            customer: {
+              name: epayCheck.name || 'Покупатель',
+              phone: epayCheck.phone || '',
+              email: epayCheck.email || '',
+            },
             paymentMethod: 'online',
             items: [],
             notificationSent: true,

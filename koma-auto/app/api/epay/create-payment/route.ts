@@ -191,16 +191,15 @@ export async function POST(request: Request) {
       console.warn('[Epay create-payment] Firestore pre-insert warning:', fbErr);
     }
 
-    // Determine return and webhook links
+    // Determine return and canonical webhook links (avoid www -> non-www 307/308 redirects on bank POSTs)
     const clientOrigin = origin || process.env.NEXT_PUBLIC_SITE_URL || 'https://koma.com.kz';
     const backLink = `${clientOrigin}/checkout/success?orderId=${invoiceId}&status=success`;
     const failureBackLink = `${clientOrigin}/checkout?orderId=${invoiceId}&status=fail`;
 
-    // Note: ePay webhook postLink must be accessible over the internet
-    const isLocal = clientOrigin.includes('localhost') || clientOrigin.includes('192.168.') || clientOrigin.includes('127.0.0.1');
-    const postLink = isLocal
-      ? 'https://koma.com.kz/api/epay/postlink'
-      : `${clientOrigin}/api/epay/postlink`;
+    const canonicalSiteUrl = (process.env.NEXT_PUBLIC_SITE_URL || 'https://koma.com.kz')
+      .replace(/\/+$/, '')
+      .replace(/^https?:\/\/www\./i, 'https://');
+    const postLink = `${canonicalSiteUrl}/api/epay/postlink`;
 
     // 1. Fetch token from Halyk ePay
     const tokenData = await getEpayToken({

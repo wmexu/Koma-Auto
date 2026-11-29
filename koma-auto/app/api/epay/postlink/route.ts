@@ -56,13 +56,15 @@ export async function POST(request: Request) {
         return NextResponse.json({ status: 'unverified' }, { status: 200 });
       }
 
-      // Idempotency Guard: Check if order is already processed to prevent duplicate MoySklad payments/tasks
+      // Idempotency Guard & Authoritative Amount Check against Neon PostgreSQL
+      let expectedOrderAmount = 0;
       if (isDbConfigured() && client) {
         try {
           const existingCheck = await client`
-            SELECT payment_status FROM orders WHERE id = ${String(invoiceId)} OR invoice_id = ${String(invoiceId)} LIMIT 1;
+            SELECT payment_status, amount FROM orders WHERE id = ${String(invoiceId)} OR invoice_id = ${String(invoiceId)} LIMIT 1;
           `;
           if (existingCheck && existingCheck.length > 0) {
+            expectedOrderAmount = Number(existingCheck[0].amount) || 0;
             const currentStatus = String(existingCheck[0].payment_status || '').toLowerCase();
             if (currentStatus === 'paid' || currentStatus === 'completed') {
               console.log(`[Halyk Postlink Idempotency] Order ${invoiceId} is ALREADY marked as paid in Neon PostgreSQL. Skipping redundant MoySklad sync.`);
@@ -72,6 +74,13 @@ export async function POST(request: Request) {
         } catch (idempErr) {
           console.warn('[Halyk Postlink] Idempotency DB check warning:', idempErr);
         }
+      }
+
+      if (expectedOrderAmount > 0 && (!epayCheck.amount || Number(epayCheck.amount) < expectedOrderAmount)) {
+        console.warn(
+          `[Security Alert] Postlink amount mismatch for ${invoiceId}: paid=${epayCheck.amount}, expected=${expectedOrderAmount}`
+        );
+        return NextResponse.json({ status: 'amount_mismatch' }, { status: 200 });
       }
 
       let updatedOrder: Order | null = null;
@@ -85,6 +94,13 @@ export async function POST(request: Request) {
           if (orderData.status === 'paid' && orderData.notificationSent) {
             console.log(`[Halyk Postlink Idempotency] Order ${invoiceId} is ALREADY marked as paid in Firestore. Skipping redundant MoySklad sync.`);
             return NextResponse.json({ status: 'ok', message: 'Order already processed' }, { status: 200 });
+          }
+          const firestoreExpected = Number(orderData.amount) || 0;
+          if (!expectedOrderAmount && firestoreExpected > 0 && (!epayCheck.amount || Number(epayCheck.amount) < firestoreExpected)) {
+            console.warn(
+              `[Security Alert] Postlink Firestore amount mismatch for ${invoiceId}: paid=${epayCheck.amount}, expected=${firestoreExpected}`
+            );
+            return NextResponse.json({ status: 'amount_mismatch' }, { status: 200 });
           }
           updatedOrder = {
             ...orderData,
